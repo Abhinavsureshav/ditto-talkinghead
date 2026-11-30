@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Ditto Live — Real-Time Cloud AI Avatar</title>
-  <link rel="stylesheet" href="styles.css?v=13" />
+  <link rel="stylesheet" href="styles.css?v=14" />
 </head>
 <body>
   <div class="app-shell">
@@ -119,10 +119,10 @@
             <div class="preset-group">
               <label for="qualityPreset">Quality</label>
               <select id="qualityPreset" aria-label="Render quality preset">
-                <option value="512:3" selected>Ultra Fast (512px · 3 steps)</option>
-                <option value="512:4">Turbo (512px · 4 steps)</option>
+                <option value="512:6" selected>Turbo (512px · 6 steps)</option>
                 <option value="720:6">Fast (720px · 6 steps)</option>
                 <option value="720:8">Balanced (720px · 8 steps)</option>
+                <option value="1200:8">HD (1200px · 8 steps)</option>
               </select>
               <label for="syncModeSelect">Sync</label>
               <select id="syncModeSelect" aria-label="Audio-Video sync buffer">
@@ -302,6 +302,6 @@
     </main>
   </div>
 
-  <script src="app.js?v=13"></script>
+  <script src="app.js?v=14"></script>
 </body>
 </html>

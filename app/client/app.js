@@ -692,10 +692,10 @@
   }
 
   function getSelectedQuality() {
-    const [maxStr, stepsStr] = (els.qualityPreset.value || "512:3").split(":");
+    const [maxStr, stepsStr] = (els.qualityPreset.value || "512:6").split(":");
     return {
       max_size: Number(maxStr) || 512,
-      sampling_timesteps: Number(stepsStr) || 3,
+      sampling_timesteps: Number(stepsStr) || 6,
       jpeg_quality: Number(els.jpegQualityRange.value) || 72,
     };
   }
