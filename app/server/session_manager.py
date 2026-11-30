@@ -70,7 +70,7 @@ class StreamConfig:
     max_size: int = 720
     sampling_timesteps: int = 6
     overlap_v2: int = 70
-    jpeg_quality: int = 85
+    jpeg_quality: int = 78
 
 
 class DittoSessionManager:
@@ -496,7 +496,6 @@ class DittoSessionManager:
                                 "fps": round(inst_fps, 1),
                                 "ttff_ms": round(ttff_ms, 1),
                                 "frames_sent": frames_sent,
-                                **self.gpu_telemetry(),
                             }
                         )
             finally:

@@ -336,8 +336,8 @@ async def stream_llm_to_tts_audio(
                 if on_text_delta is not None:
                     await on_text_delta(token)
 
-                # Keep short answers in one continuous Edge-TTS stream to avoid inter-sentence pauses
-                if len(buf) >= 120:
+                # Keep 1-2 sentence replies in one continuous Edge-TTS stream to avoid inter-sentence pauses
+                if len(buf) >= 260:
                     parts = _SENTENCE_SPLIT_RE.split(buf)
                     if len(parts) > 1:
                         for sent in parts[:-1]:

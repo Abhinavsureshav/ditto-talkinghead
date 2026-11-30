@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Ditto Live — Real-Time Cloud AI Avatar</title>
-  <link rel="stylesheet" href="styles.css?v=5" />
+  <link rel="stylesheet" href="styles.css?v=6" />
 </head>
 <body>
   <div class="app-shell">
@@ -125,7 +125,7 @@
               </select>
               <label for="syncModeSelect">Sync</label>
               <select id="syncModeSelect" aria-label="Audio-Video sync buffer">
-                <option value="auto" selected>Adaptive Sync (720ms)</option>
+                <option value="auto" selected>Adaptive Sync (1.1s)</option>
                 <option value="low">Low Latency (480ms)</option>
                 <option value="smooth">Smooth (Wait Turn)</option>
               </select>
@@ -290,8 +290,8 @@
           <div class="control-block">
             <h3>JPEG Stream Quality</h3>
             <div class="range-row">
-              <input id="jpegQualityRange" type="range" min="60" max="95" step="5" value="85" />
-              <span id="jpegQualityVal">85</span>
+              <input id="jpegQualityRange" type="range" min="60" max="95" step="2" value="78" />
+              <span id="jpegQualityVal">78</span>
             </div>
           </div>
         </div>
@@ -301,6 +301,6 @@
     </main>
   </div>
 
-  <script src="app.js?v=5"></script>
+  <script src="app.js?v=6"></script>
 </body>
 </html>

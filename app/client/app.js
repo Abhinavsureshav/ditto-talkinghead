@@ -10,7 +10,7 @@
 
   const SYNC_PRESETS = {
     low: { startFrames: 12, rebufferFrames: 16, waitTurn: false },
-    auto: { startFrames: 18, rebufferFrames: 24, waitTurn: false },
+    auto: { startFrames: 28, rebufferFrames: 28, waitTurn: false },
     smooth: { startFrames: 180, rebufferFrames: 90, waitTurn: true },
   };
   const LS_API_KEY = "ditto_session_api_key";
@@ -386,8 +386,19 @@
     enqueueAVFrame(frameIdx, mediaTsMs, jpegBuffer, pcmFloat32) {
       this.ensureAudio();
       const blob = new Blob([jpegBuffer], { type: "image/jpeg" });
-      const bitmapPromise = createImageBitmap(blob);
-      this.incoming.push({ frameIdx, mediaTsMs, bitmapPromise, pcmFloat32 });
+      const pkt = { frameIdx, mediaTsMs, bmp: null, broken: false, cancelled: false, pcmFloat32 };
+      createImageBitmap(blob)
+        .then((bmp) => {
+          if (pkt.cancelled) {
+            bmp.close();
+            return;
+          }
+          pkt.bmp = bmp;
+        })
+        .catch(() => {
+          pkt.broken = true;
+        });
+      this.incoming.push(pkt);
       this._drain();
     }
 
@@ -427,11 +438,7 @@
           const pkt = this.incoming.shift();
           merged.set(pkt.pcmFloat32, offset);
           offset += pkt.pcmFloat32.length;
-          this.scheduledVideo.push({
-            frameIdx: pkt.frameIdx,
-            mediaTsMs: pkt.mediaTsMs,
-            bitmapPromise: pkt.bitmapPromise,
-          });
+          this.scheduledVideo.push(pkt);
         }
         if (merged.length > 0) {
           this.workletAvailSamples += merged.length;
@@ -461,11 +468,8 @@
         const t0 = burstStart + offset / AUDIO_SR;
         merged.set(pkt.pcmFloat32, offset);
         offset += pkt.pcmFloat32.length;
-        this.scheduledVideo.push({
-          frameIdx: pkt.frameIdx,
-          startTime: t0,
-          bitmapPromise: pkt.bitmapPromise,
-        });
+        pkt.startTime = t0;
+        this.scheduledVideo.push(pkt);
         this.nextAudioTime = t0 + dur;
       }
       if (merged.length > 0) {
@@ -518,10 +522,18 @@
       this.activeSources.clear();
 
       for (const item of this.incoming) {
-        item.bitmapPromise.then((b) => b.close()).catch(() => {});
+        item.cancelled = true;
+        if (item.bmp) {
+          item.bmp.close();
+          item.bmp = null;
+        }
       }
       for (const item of this.scheduledVideo) {
-        item.bitmapPromise.then((b) => b.close()).catch(() => {});
+        item.cancelled = true;
+        if (item.bmp) {
+          item.bmp.close();
+          item.bmp = null;
+        }
       }
       this.incoming = [];
       this.scheduledVideo = [];
@@ -530,7 +542,6 @@
       this.hasStartedBurst = false;
       this.onIdleCallback = null;
       this._lastIdleFrameIdx = -1;
-      state.idleLoopStartMs = 0;
       els.bufVal.textContent = "0 ms";
       if (state.idleHoldBitmap && state.idleLoopFrames.length <= 1) {
         this.drawBitmap(state.idleHoldBitmap);
@@ -558,24 +569,20 @@
             const forceFlush = this.turnEnded && this.incoming.length === 0 && !this.workletPlaying;
             while (
               this.scheduledVideo.length > 0 &&
-              (forceFlush || this.scheduledVideo[0].mediaTsMs <= curMediaMs + 10)
+              (this.scheduledVideo[0].bmp || this.scheduledVideo[0].broken) &&
+              (forceFlush || this.scheduledVideo[0].mediaTsMs <= curMediaMs + 12)
             ) {
               const item = this.scheduledVideo.shift();
-              if (latestDue) {
-                latestDue.bitmapPromise.then((b) => b.close()).catch(() => {});
+              if (latestDue && latestDue.bmp) {
+                latestDue.bmp.close();
+                latestDue.bmp = null;
               }
               latestDue = item;
             }
-            if (latestDue) {
-              const gen = this._drawGeneration;
-              latestDue.bitmapPromise
-                .then((bmp) => {
-                  if (gen === this._drawGeneration) {
-                    this.drawBitmap(bmp);
-                  }
-                  bmp.close();
-                })
-                .catch(() => {});
+            if (latestDue && latestDue.bmp) {
+              this.drawBitmap(latestDue.bmp);
+              latestDue.bmp.close();
+              latestDue.bmp = null;
             }
           } else {
             const now = this.audioCtx.currentTime;
@@ -584,23 +591,22 @@
             els.bufVal.textContent = `${queuedAudioMs + prebufMs} ms`;
 
             let latestDue = null;
-            while (this.scheduledVideo.length > 0 && this.scheduledVideo[0].startTime <= now + 0.008) {
+            while (
+              this.scheduledVideo.length > 0 &&
+              (this.scheduledVideo[0].bmp || this.scheduledVideo[0].broken) &&
+              this.scheduledVideo[0].startTime <= now + 0.01
+            ) {
               const item = this.scheduledVideo.shift();
-              if (latestDue) {
-                latestDue.bitmapPromise.then((b) => b.close()).catch(() => {});
+              if (latestDue && latestDue.bmp) {
+                latestDue.bmp.close();
+                latestDue.bmp = null;
               }
               latestDue = item;
             }
-            if (latestDue) {
-              const gen = this._drawGeneration;
-              latestDue.bitmapPromise
-                .then((bmp) => {
-                  if (gen === this._drawGeneration) {
-                    this.drawBitmap(bmp);
-                  }
-                  bmp.close();
-                })
-                .catch(() => {});
+            if (latestDue && latestDue.bmp) {
+              this.drawBitmap(latestDue.bmp);
+              latestDue.bmp.close();
+              latestDue.bmp = null;
             }
           }
 
@@ -675,7 +681,7 @@
     return {
       max_size: Number(maxStr) || 720,
       sampling_timesteps: Number(stepsStr) || 6,
-      jpeg_quality: Number(els.jpegQualityRange.value) || 85,
+      jpeg_quality: Number(els.jpegQualityRange.value) || 78,
     };
   }
 
