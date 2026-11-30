@@ -189,11 +189,11 @@ async def stream_llm_tokens(
                     chunk = json.loads(body)
                 except json.JSONDecodeError:
                     continue
-                delta = (
-                    chunk.get("choices", [{}])[0]
-                    .get("delta", {})
-                    .get("content")
-                )
+                choices = chunk.get("choices") or []
+                if not choices:
+                    continue
+                delta_obj = choices[0].get("delta") or {}
+                delta = delta_obj.get("content")
                 if delta:
                     yield delta
 
