@@ -230,7 +230,7 @@ class KnowledgeBase:
             ]
 
     def concise_fallback_answer(self, query: str) -> str | None:
-        """Return a crisp 1-sentence (or <=175 char) spoken answer from the top matching KB passage."""
+        """Return a crisp ~4-5s spoken answer (<=115 chars) from the top matching KB passage."""
         hits = self.search(query, top_k=2)
         if not hits or hits[0]["score"] < 1.5:
             return None
@@ -239,17 +239,26 @@ class KnowledgeBase:
         if not sentences:
             return None
 
-        # Pick the highest-scoring sentence; include a 2nd only if total stays concise (~6s speech)
         q_tokens = set(_tokenize(query))
         ranked = sorted(
             enumerate(sentences),
             key=lambda item: (len(q_tokens & set(_tokenize(item[1]))), -item[0]),
             reverse=True,
         )
-        best_idx = ranked[0][0]
-        chosen_idxs = [best_idx]
-        if len(ranked) > 1:
-            second_idx = ranked[1][0]
-            if len(sentences[best_idx]) + 1 + len(sentences[second_idx]) <= 175:
-                chosen_idxs = sorted([best_idx, second_idx])
-        return " ".join(sentences[i] for i in chosen_idxs)
+        ans = ranked[0][1]
+        if len(ans) > 115:
+            # Strip parenthetical notes first so core spoken statement stays crisp
+            compact = re.sub(r"\s*\([^)]*\)", "", ans).strip()
+            compact = re.sub(r"\s{2,}", " ", compact)
+            if 35 <= len(compact) <= 125:
+                return compact
+            # Otherwise trim at the first clause boundary after 45 chars
+            for sep in ("; ", ", "):
+                idx = compact.find(sep, 45)
+                if 45 <= idx <= 115:
+                    return compact[:idx].rstrip(",;") + "."
+            ans = compact
+        elif len(ranked) > 1 and len(ans) + 1 + len(ranked[1][1]) <= 115:
+            chosen = sorted([ranked[0][0], ranked[1][0]])
+            return " ".join(sentences[i] for i in chosen)
+        return ans

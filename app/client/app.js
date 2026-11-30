@@ -9,8 +9,8 @@
   const AUDIO_SR = 16000;
 
   const SYNC_PRESETS = {
-    low: { startFrames: 8, rebufferFrames: 8, waitTurn: false },
-    auto: { startFrames: 14, rebufferFrames: 12, waitTurn: false },
+    low: { startFrames: 12, rebufferFrames: 12, waitTurn: false },
+    auto: { startFrames: 28, rebufferFrames: 24, waitTurn: false },
     smooth: { startFrames: 180, rebufferFrames: 90, waitTurn: true },
   };
   const LS_API_KEY = "ditto_session_api_key";
@@ -226,13 +226,7 @@
           return true;
         }
         const len = this.ring.length;
-        const avail = Math.max(0, this.writeIdx - this.readPos);
-        let rateScale = 1.0;
-        if (!this.turnEnded) {
-          if (avail < 4000) rateScale = 0.88;
-          else if (avail < 8000) rateScale = 0.94;
-        }
-        const step = (this.inRate / sampleRate) * rateScale;
+        const step = this.inRate / sampleRate;
         for (let i = 0; i < out.length; i++) {
           const idx0 = Math.floor(this.readPos);
           if (idx0 + 1 >= this.writeIdx) {
