@@ -9,8 +9,8 @@
   const AUDIO_SR = 16000;
 
   const SYNC_PRESETS = {
-    low: { startFrames: 10, rebufferFrames: 10, waitTurn: false },
-    auto: { startFrames: 14, rebufferFrames: 12, waitTurn: false },
+    low: { startFrames: 8, rebufferFrames: 8, waitTurn: false },
+    auto: { startFrames: 12, rebufferFrames: 10, waitTurn: false },
     smooth: { startFrames: 180, rebufferFrames: 90, waitTurn: true },
   };
   const LS_API_KEY = "ditto_sarvam_api_key";
@@ -193,6 +193,7 @@
         this.writeIdx = 0;
         this.readPos = 0.0;
         this.playing = false;
+        this.turnEnded = false;
         this.fadeGain = 0.0;
         this.gen = 0;
         this._ticks = 0;
@@ -207,11 +208,14 @@
             }
           } else if (msg.type === "play") {
             this.playing = true;
+          } else if (msg.type === "turn_ended") {
+            this.turnEnded = Boolean(msg.ended);
           } else if (msg.type === "reset") {
             this.gen = msg.gen || 0;
             this.writeIdx = 0;
             this.readPos = 0.0;
             this.playing = false;
+            this.turnEnded = false;
             this.fadeGain = 0.0;
           }
         };
@@ -223,7 +227,9 @@
           return true;
         }
         const len = this.ring.length;
-        const step = this.inRate / sampleRate;
+        const avail = Math.max(0, this.writeIdx - this.readPos);
+        const rateScale = (!this.turnEnded && avail < 2560) ? (avail < 1440 ? 0.85 : 0.92) : 1.0;
+        const step = (this.inRate / sampleRate) * rateScale;
         for (let i = 0; i < out.length; i++) {
           const idx0 = Math.floor(this.readPos);
           if (idx0 + 1 >= this.writeIdx) {
@@ -409,6 +415,9 @@
 
     markTurnEnded() {
       this.turnEnded = true;
+      if (this.workletNode) {
+        this.workletNode.port.postMessage({ type: "turn_ended", ended: true });
+      }
       this._drain();
       this._maybeNotifyIdle();
     }
@@ -684,11 +693,11 @@
   }
 
   function getSelectedQuality() {
-    const [maxStr, stepsStr] = (els.qualityPreset.value || "576:4").split(":");
+    const [maxStr, stepsStr] = (els.qualityPreset.value || "512:3").split(":");
     return {
-      max_size: Number(maxStr) || 576,
-      sampling_timesteps: Number(stepsStr) || 4,
-      jpeg_quality: Number(els.jpegQualityRange.value) || 76,
+      max_size: Number(maxStr) || 512,
+      sampling_timesteps: Number(stepsStr) || 3,
+      jpeg_quality: Number(els.jpegQualityRange.value) || 74,
     };
   }
 

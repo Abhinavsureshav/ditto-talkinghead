@@ -13,6 +13,17 @@ from app.server.audio_buffer import TARGET_SR, pcm16_bytes_to_float32
 
 
 SARVAM_TTS_STREAM_URL = "https://api.sarvam.ai/text-to-speech/stream"
+_HTTP_CLIENT: httpx.AsyncClient | None = None
+
+
+def _get_tts_http_client() -> httpx.AsyncClient:
+    global _HTTP_CLIENT
+    if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+        _HTTP_CLIENT = httpx.AsyncClient(
+            timeout=60.0,
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        )
+    return _HTTP_CLIENT
 
 BUILTIN_SARVAM_VOICES = [
     {"id": "shubh", "label": "Shubh (Default · Male)", "provider": "sarvam"},
@@ -114,7 +125,7 @@ async def _sarvam_linear16_stream(
     speaker: str,
     language_code: str,
     api_key: str,
-    chunk_bytes: int = 3200,  # 1600 samples = 100 ms @ 16 kHz PCM16 LE
+    chunk_bytes: int = 1600,  # 800 samples = 50 ms @ 16 kHz PCM16 LE
 ) -> AsyncIterator[np.ndarray]:
     tts_model = os.getenv("SARVAM_TTS_MODEL", "bulbul:v3").strip() or "bulbul:v3"
     valid_speakers = {v["id"] for v in BUILTIN_SARVAM_VOICES}
@@ -128,41 +139,41 @@ async def _sarvam_linear16_stream(
         "speech_sample_rate": TARGET_SR,
     }
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        async with client.stream(
-            "POST",
-            SARVAM_TTS_STREAM_URL,
-            headers={
-                "api-subscription-key": api_key,
-                "Content-Type": "application/json",
-            },
-            json=payload,
-        ) as resp:
-            if resp.status_code >= 400:
-                body = (await resp.aread()).decode("utf-8", errors="replace")
-                raise RuntimeError(f"Sarvam TTS error ({resp.status_code}): {body}")
+    client = _get_tts_http_client()
+    async with client.stream(
+        "POST",
+        SARVAM_TTS_STREAM_URL,
+        headers={
+            "api-subscription-key": api_key,
+            "Content-Type": "application/json",
+        },
+        json=payload,
+    ) as resp:
+        if resp.status_code >= 400:
+            body = (await resp.aread()).decode("utf-8", errors="replace")
+            raise RuntimeError(f"Sarvam TTS error ({resp.status_code}): {body}")
 
-            buf = bytearray()
-            header_checked = False
-            async for chunk in resp.aiter_bytes(chunk_bytes):
-                if not chunk:
+        buf = bytearray()
+        header_checked = False
+        async for chunk in resp.aiter_bytes(chunk_bytes):
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if not header_checked:
+                if not _strip_optional_wav_header(buf):
                     continue
-                buf.extend(chunk)
-                if not header_checked:
-                    if not _strip_optional_wav_header(buf):
-                        continue
-                    header_checked = True
-                while len(buf) >= chunk_bytes:
-                    usable = (chunk_bytes // 2) * 2
-                    raw = bytes(buf[:usable])
-                    del buf[:usable]
-                    yield pcm16_bytes_to_float32(raw)
+                header_checked = True
+            while len(buf) >= chunk_bytes:
+                usable = (chunk_bytes // 2) * 2
+                raw = bytes(buf[:usable])
+                del buf[:usable]
+                yield pcm16_bytes_to_float32(raw)
 
-            if not header_checked and buf:
-                _strip_optional_wav_header(buf)
-            rem = (len(buf) // 2) * 2
-            if rem > 0:
-                yield pcm16_bytes_to_float32(bytes(buf[:rem]))
+        if not header_checked and buf:
+            _strip_optional_wav_header(buf)
+        rem = (len(buf) // 2) * 2
+        if rem > 0:
+            yield pcm16_bytes_to_float32(bytes(buf[:rem]))
 
 
 async def synthesize_text_stream(

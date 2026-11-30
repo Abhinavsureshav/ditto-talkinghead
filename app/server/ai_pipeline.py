@@ -36,6 +36,18 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+_FIRST_CLAUSE_SPLIT_RE = re.compile(r"(?<=[.!?,;:])\s+|\n+")
+_AI_HTTP_CLIENT: httpx.AsyncClient | None = None
+
+
+def _get_ai_http_client() -> httpx.AsyncClient:
+    global _AI_HTTP_CLIENT
+    if _AI_HTTP_CLIENT is None or _AI_HTTP_CLIENT.is_closed:
+        _AI_HTTP_CLIENT = httpx.AsyncClient(
+            timeout=60.0,
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        )
+    return _AI_HTTP_CLIENT
 
 
 def resolve_sarvam_api_key(api_key_override: str | None = None) -> str:
@@ -111,20 +123,21 @@ async def transcribe_audio(
     stt_model = os.getenv("SARVAM_STT_MODEL", "saaras:v4").strip() or "saaras:v4"
     lang = (language_code or os.getenv("SARVAM_STT_LANGUAGE", "unknown")).strip() or "unknown"
 
-    async with httpx.AsyncClient(timeout=45.0) as client:
-        resp = await client.post(
-            SARVAM_STT_URL,
-            headers={"api-subscription-key": api_key},
-            files={"file": ("mic.wav", wav_bytes, "audio/wav")},
-            data={
-                "model": stt_model,
-                "mode": "transcribe",
-                "language_code": lang,
-            },
-        )
-        if resp.status_code >= 400:
-            raise RuntimeError(f"Sarvam STT error ({resp.status_code}): {resp.text}")
-        return resp.json().get("transcript", "").strip()
+    client = _get_ai_http_client()
+    resp = await client.post(
+        SARVAM_STT_URL,
+        headers={"api-subscription-key": api_key},
+        files={"file": ("mic.wav", wav_bytes, "audio/wav")},
+        data={
+            "model": stt_model,
+            "mode": "transcribe",
+            "language_code": lang,
+        },
+        timeout=45.0,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Sarvam STT error ({resp.status_code}): {resp.text}")
+    return resp.json().get("transcript", "").strip()
 
 
 async def stream_llm_tokens(
@@ -171,45 +184,45 @@ async def stream_llm_tokens(
         # Turn off reasoning tokens so max_tokens goes directly to the spoken answer
         payload["reasoning_effort"] = None
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        async with client.stream(
-            "POST",
-            SARVAM_CHAT_URL,
-            headers={
-                "api-subscription-key": api_key,
-                "Content-Type": "application/json",
-            },
-            json=payload,
-        ) as resp:
-            if resp.status_code >= 400:
-                body = (await resp.aread()).decode("utf-8", errors="replace")
-                raise RuntimeError(f"Sarvam LLM error ({resp.status_code}): {body}")
-            emitted = False
-            async for line in resp.aiter_lines():
-                if not line or not line.startswith("data:"):
-                    continue
-                body = line[5:].strip()
-                if body == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(body)
-                except json.JSONDecodeError:
-                    continue
-                if "error" in chunk and chunk["error"]:
-                    raise RuntimeError(f"Sarvam LLM stream error: {chunk['error']}")
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                first = choices[0] or {}
-                delta_obj = first.get("delta") or first.get("message") or {}
-                delta = delta_obj.get("content")
-                if delta:
-                    emitted = True
-                    yield delta
-            if not emitted:
-                raise RuntimeError(
-                    f"Sarvam LLM ({mdl}) returned no spoken content. Try switching to sarvam-105b-conversations or retrying."
-                )
+    client = _get_ai_http_client()
+    async with client.stream(
+        "POST",
+        SARVAM_CHAT_URL,
+        headers={
+            "api-subscription-key": api_key,
+            "Content-Type": "application/json",
+        },
+        json=payload,
+    ) as resp:
+        if resp.status_code >= 400:
+            body = (await resp.aread()).decode("utf-8", errors="replace")
+            raise RuntimeError(f"Sarvam LLM error ({resp.status_code}): {body}")
+        emitted = False
+        async for line in resp.aiter_lines():
+            if not line or not line.startswith("data:"):
+                continue
+            body = line[5:].strip()
+            if body == "[DONE]":
+                break
+            try:
+                chunk = json.loads(body)
+            except json.JSONDecodeError:
+                continue
+            if "error" in chunk and chunk["error"]:
+                raise RuntimeError(f"Sarvam LLM stream error: {chunk['error']}")
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            first = choices[0] or {}
+            delta_obj = first.get("delta") or first.get("message") or {}
+            delta = delta_obj.get("content")
+            if delta:
+                emitted = True
+                yield delta
+        if not emitted:
+            raise RuntimeError(
+                f"Sarvam LLM ({mdl}) returned no spoken content. Try switching to sarvam-105b-conversations or retrying."
+            )
 
 
 async def stream_llm_to_tts_audio(
@@ -250,10 +263,11 @@ async def stream_llm_to_tts_audio(
                 if on_text_delta is not None:
                     await on_text_delta(token)
 
-                # Flush the very first sentence/clause ASAP to minimize response latency
-                threshold = 24 if not flushed_any else 80
+                # Flush the very first clause ASAP to minimize response latency
+                threshold = 28 if not flushed_any else 85
                 if len(buf) >= threshold:
-                    parts = _SENTENCE_SPLIT_RE.split(buf)
+                    splitter = _FIRST_CLAUSE_SPLIT_RE if not flushed_any else _SENTENCE_SPLIT_RE
+                    parts = splitter.split(buf)
                     if len(parts) > 1:
                         for sent in parts[:-1]:
                             s = sent.strip()
