@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import re
 from typing import AsyncIterator
@@ -10,7 +9,7 @@ from typing import AsyncIterator
 import httpx
 import numpy as np
 
-from app.server.audio_buffer import TARGET_SR
+from app.server.audio_buffer import TARGET_SR, pcm16_bytes_to_float32
 
 
 SARVAM_TTS_STREAM_URL = "https://api.sarvam.ai/text-to-speech/stream"
@@ -94,98 +93,29 @@ def list_tts_voices() -> dict[str, object]:
     }
 
 
-async def _decode_audio_stream_ffmpeg(
-    byte_iter: AsyncIterator[bytes],
-    input_format: str = "mp3",
-    chunk_samples: int = 3200,
-) -> AsyncIterator[np.ndarray]:
-    """Decode streamed compressed audio bytes (e.g. MP3) to 16 kHz float32 via ffmpeg."""
-    proc = await asyncio.create_subprocess_exec(
-        "ffmpeg",
-        "-loglevel",
-        "error",
-        "-f",
-        input_format,
-        "-i",
-        "pipe:0",
-        "-f",
-        "f32le",
-        "-ac",
-        "1",
-        "-ar",
-        str(TARGET_SR),
-        "pipe:1",
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    assert proc.stdin is not None and proc.stdout is not None
-
-    out_q: asyncio.Queue[np.ndarray | Exception | None] = asyncio.Queue()
-
-    async def _feed_stdin() -> None:
-        try:
-            async for chunk in byte_iter:
-                if chunk:
-                    proc.stdin.write(chunk)
-                    await proc.stdin.drain()
-        except BrokenPipeError:
-            pass
-        finally:
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
-
-    async def _read_stdout() -> None:
-        bytes_per_chunk = chunk_samples * 4  # float32 = 4 bytes
-        buf = bytearray()
-        try:
-            while True:
-                data = await proc.stdout.read(4096)
-                if not data:
-                    break
-                buf.extend(data)
-                while len(buf) >= bytes_per_chunk:
-                    raw = bytes(buf[:bytes_per_chunk])
-                    del buf[:bytes_per_chunk]
-                    arr = np.frombuffer(raw, dtype="<f4").copy()
-                    await out_q.put(arr)
-            rem_len = (len(buf) // 4) * 4
-            if rem_len > 0:
-                arr = np.frombuffer(bytes(buf[:rem_len]), dtype="<f4").copy()
-                await out_q.put(arr)
-        except Exception as exc:
-            await out_q.put(exc)
-        finally:
-            await out_q.put(None)
-
-    feed_task = asyncio.create_task(_feed_stdin())
-    read_task = asyncio.create_task(_read_stdout())
-
-    try:
-        while True:
-            item = await out_q.get()
-            if item is None:
-                break
-            if isinstance(item, Exception):
-                raise item
-            yield item
-    finally:
-        await asyncio.gather(feed_task, read_task, return_exceptions=True)
-        if proc.returncode is None:
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except asyncio.TimeoutError:
-                proc.kill()
+def _strip_optional_wav_header(buf: bytearray) -> bool:
+    """If stream begins with a RIFF/WAVE header, advance past the 'data' chunk header."""
+    if len(buf) < 4:
+        return True  # Need more bytes to inspect magic
+    if not buf.startswith(b"RIFF"):
+        return True  # Raw headerless linear16 PCM
+    data_idx = buf.find(b"data", 12)
+    if data_idx == -1:
+        return len(buf) >= 256  # Wait briefly unless malformed
+    header_end = data_idx + 8
+    if len(buf) < header_end:
+        return False
+    del buf[:header_end]
+    return True
 
 
-async def _sarvam_mp3_stream(
+async def _sarvam_linear16_stream(
     text: str,
     speaker: str,
     language_code: str,
     api_key: str,
-) -> AsyncIterator[bytes]:
+    chunk_bytes: int = 3200,  # 1600 samples = 100 ms @ 16 kHz PCM16 LE
+) -> AsyncIterator[np.ndarray]:
     tts_model = os.getenv("SARVAM_TTS_MODEL", "bulbul:v3").strip() or "bulbul:v3"
     valid_speakers = {v["id"] for v in BUILTIN_SARVAM_VOICES}
     chosen_speaker = speaker if speaker in valid_speakers else os.getenv("SARVAM_TTS_SPEAKER", "shubh")
@@ -194,7 +124,7 @@ async def _sarvam_mp3_stream(
         "target_language_code": language_code,
         "model": tts_model,
         "speaker": chosen_speaker,
-        "output_audio_codec": "mp3",
+        "output_audio_codec": "linear16",
         "speech_sample_rate": TARGET_SR,
     }
 
@@ -211,9 +141,28 @@ async def _sarvam_mp3_stream(
             if resp.status_code >= 400:
                 body = (await resp.aread()).decode("utf-8", errors="replace")
                 raise RuntimeError(f"Sarvam TTS error ({resp.status_code}): {body}")
-            async for chunk in resp.aiter_bytes(4096):
-                if chunk:
-                    yield chunk
+
+            buf = bytearray()
+            header_checked = False
+            async for chunk in resp.aiter_bytes(chunk_bytes):
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if not header_checked:
+                    if not _strip_optional_wav_header(buf):
+                        continue
+                    header_checked = True
+                while len(buf) >= chunk_bytes:
+                    usable = (chunk_bytes // 2) * 2
+                    raw = bytes(buf[:usable])
+                    del buf[:usable]
+                    yield pcm16_bytes_to_float32(raw)
+
+            if not header_checked and buf:
+                _strip_optional_wav_header(buf)
+            rem = (len(buf) // 2) * 2
+            if rem > 0:
+                yield pcm16_bytes_to_float32(bytes(buf[:rem]))
 
 
 async def synthesize_text_stream(
@@ -241,8 +190,5 @@ async def synthesize_text_stream(
     speaker = (voice or os.getenv("SARVAM_TTS_SPEAKER", "shubh")).strip().lower()
     target_lang = resolve_sarvam_tts_language(clean, language)
 
-    async for arr in _decode_audio_stream_ffmpeg(
-        _sarvam_mp3_stream(clean, speaker, target_lang, api_key),
-        input_format="mp3",
-    ):
+    async for arr in _sarvam_linear16_stream(clean, speaker, target_lang, api_key):
         yield arr

@@ -306,6 +306,7 @@ class RealtimeStreamSDK(StreamSDK):
         self.decode_f3d = FastDecodeF3D(self.decode_f3d)
 
         self._avatar_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._zero_feat_cache: dict[int, np.ndarray] = {}
         self._cache_lock = threading.Lock()
         self.frame_queue: queue.Queue[FramePacket | None] = queue.Queue(maxsize=256)
         self.stage_stats: dict[str, StageStats] = {}
@@ -499,9 +500,13 @@ class RealtimeStreamSDK(StreamSDK):
         self.writer_pbar = _NoOpPbar()
 
         if self.online_mode:
-            self.audio_feat = self.wav2feat.wav2feat(
-                np.zeros((self.overlap_v2 * 640,), dtype=np.float32), sr=16000
-            )
+            cached_zero = self._zero_feat_cache.get(self.overlap_v2)
+            if cached_zero is None:
+                cached_zero = self.wav2feat.wav2feat(
+                    np.zeros((self.overlap_v2 * 640,), dtype=np.float32), sr=16000
+                ).copy()
+                self._zero_feat_cache[self.overlap_v2] = cached_zero
+            self.audio_feat = cached_zero.copy()
             assert len(self.audio_feat) == self.overlap_v2
         else:
             self.audio_feat = np.zeros((0, self.wav2feat.feat_dim), dtype=np.float32)

@@ -230,10 +230,12 @@ async def stream_llm_to_tts_audio(
     messages = session.build_messages()
 
     sentence_q: asyncio.Queue[str | None] = asyncio.Queue()
+    audio_q: asyncio.Queue[np.ndarray | BaseException | None] = asyncio.Queue(maxsize=32)
     full_reply_parts: list[str] = []
 
     async def _produce_sentences() -> None:
         buf = ""
+        flushed_any = False
         try:
             async for token in stream_llm_tokens(
                 messages,
@@ -248,18 +250,22 @@ async def stream_llm_to_tts_audio(
                 if on_text_delta is not None:
                     await on_text_delta(token)
 
-                # Keep 1-2 sentence replies in one continuous Sarvam TTS stream to avoid mid-reply gaps
-                if len(buf) >= 260:
+                # Flush the very first sentence/clause ASAP to minimize response latency
+                threshold = 24 if not flushed_any else 80
+                if len(buf) >= threshold:
                     parts = _SENTENCE_SPLIT_RE.split(buf)
                     if len(parts) > 1:
                         for sent in parts[:-1]:
                             s = sent.strip()
                             if s:
+                                flushed_any = True
                                 await sentence_q.put(s)
                         buf = parts[-1]
             tail = buf.strip()
             if tail and (cancel_event is None or not cancel_event.is_set()):
                 await sentence_q.put(tail)
+        except BaseException as exc:
+            await audio_q.put(exc)
         finally:
             await sentence_q.put(None)
             full_reply = "".join(full_reply_parts).strip()
@@ -268,23 +274,40 @@ async def stream_llm_to_tts_audio(
                 if on_full_reply is not None:
                     await on_full_reply(full_reply)
 
+    async def _tts_worker() -> None:
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                sentence = await sentence_q.get()
+                if sentence is None:
+                    break
+                async for audio_chunk in synthesize_text_stream(
+                    sentence,
+                    provider=tts_provider,
+                    voice=tts_voice,
+                    language=tts_language,
+                    api_key_override=api_key_override,
+                ):
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    await audio_q.put(audio_chunk)
+        except BaseException as exc:
+            await audio_q.put(exc)
+        finally:
+            await audio_q.put(None)
+
     producer = asyncio.create_task(_produce_sentences())
+    tts_task = asyncio.create_task(_tts_worker())
     try:
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 break
-            sentence = await sentence_q.get()
-            if sentence is None:
+            item = await audio_q.get()
+            if item is None:
                 break
-            async for audio_chunk in synthesize_text_stream(
-                sentence,
-                provider=tts_provider,
-                voice=tts_voice,
-                language=tts_language,
-                api_key_override=api_key_override,
-            ):
-                if cancel_event is not None and cancel_event.is_set():
-                    break
-                yield audio_chunk
+            if isinstance(item, BaseException):
+                raise item
+            yield item
     finally:
-        await producer
+        await asyncio.gather(producer, tts_task, return_exceptions=True)

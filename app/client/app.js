@@ -9,8 +9,8 @@
   const AUDIO_SR = 16000;
 
   const SYNC_PRESETS = {
-    low: { startFrames: 12, rebufferFrames: 16, waitTurn: false },
-    auto: { startFrames: 28, rebufferFrames: 28, waitTurn: false },
+    low: { startFrames: 10, rebufferFrames: 10, waitTurn: false },
+    auto: { startFrames: 14, rebufferFrames: 12, waitTurn: false },
     smooth: { startFrames: 180, rebufferFrames: 90, waitTurn: true },
   };
   const LS_API_KEY = "ditto_sarvam_api_key";
@@ -281,6 +281,7 @@
       this._drawGeneration = 0;
       this._audioGen = 0;
       this._lastIdleFrameIdx = -1;
+      this.autoBonusFrames = 0;
       this._startRaf();
     }
 
@@ -322,6 +323,9 @@
                 this.workletAvailSamples = 0;
                 this.reportedReadPos = m.readPos;
                 this.reportedAtMs = performance.now();
+                if (!this.turnEnded && els.syncModeSelect.value === "auto") {
+                  this.autoBonusFrames = Math.min(18, (this.autoBonusFrames || 0) + 6);
+                }
                 this._drain();
                 this._maybeNotifyIdle();
               }
@@ -414,15 +418,17 @@
       if (!this.useFallback && !this.workletReady) return;
 
       const preset = this._getPreset();
+      const isAuto = !els.syncModeSelect.value || els.syncModeSelect.value === "auto";
+      const bonus = isAuto ? (this.autoBonusFrames || 0) : 0;
       if (!this.turnEnded) {
         if (preset.waitTurn) {
           return;
         }
-        if (!this.hasStartedBurst && this.incoming.length < preset.startFrames) {
+        if (!this.hasStartedBurst && this.incoming.length < preset.startFrames + bonus) {
           return;
         }
         const totalAvailFrames = this.incoming.length + Math.floor(this.workletAvailSamples / 640);
-        if (this.hasStartedBurst && !this.workletPlaying && !this.useFallback && totalAvailFrames < preset.rebufferFrames) {
+        if (this.hasStartedBurst && !this.workletPlaying && !this.useFallback && totalAvailFrames < preset.rebufferFrames + Math.floor(bonus / 2)) {
           return;
         }
       }
@@ -678,11 +684,11 @@
   }
 
   function getSelectedQuality() {
-    const [maxStr, stepsStr] = (els.qualityPreset.value || "720:6").split(":");
+    const [maxStr, stepsStr] = (els.qualityPreset.value || "576:4").split(":");
     return {
-      max_size: Number(maxStr) || 720,
-      sampling_timesteps: Number(stepsStr) || 6,
-      jpeg_quality: Number(els.jpegQualityRange.value) || 78,
+      max_size: Number(maxStr) || 576,
+      sampling_timesteps: Number(stepsStr) || 4,
+      jpeg_quality: Number(els.jpegQualityRange.value) || 76,
     };
   }
 

@@ -67,10 +67,10 @@ def float32_to_pcm16_bytes(audio_f32: np.ndarray) -> bytes:
 @dataclass
 class StreamConfig:
     avatar_name: str = "custom_character.jpg"
-    max_size: int = 720
-    sampling_timesteps: int = 6
-    overlap_v2: int = 70
-    jpeg_quality: int = 78
+    max_size: int = 576
+    sampling_timesteps: int = 4
+    overlap_v2: int = 60
+    jpeg_quality: int = 76
 
 
 class DittoSessionManager:
@@ -109,7 +109,7 @@ class DittoSessionManager:
         t0 = time.perf_counter()
         self.sdk = RealtimeStreamSDK(self.cfg_pkl, self.data_root)
         if Path(self.default_avatar).is_file():
-            default_max = int(os.getenv("DITTO_DEFAULT_MAX_SIZE", "720"))
+            default_max = int(os.getenv("DITTO_DEFAULT_MAX_SIZE", "576"))
             avatar_name = Path(self.default_avatar).name
             self.sdk.get_cached_source_info(self.default_avatar, max_size=default_max)
             self.get_idle_jpeg(avatar_name, max_size=default_max)
