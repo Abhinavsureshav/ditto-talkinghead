@@ -662,6 +662,55 @@ select {
   flex: 1;
 }
 
+.field-label {
+  display: block;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+
+.api-key-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.api-key-box input,
+.kb-add-box input,
+.kb-add-box textarea {
+  width: 100%;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-family: inherit;
+  font-size: 0.8rem;
+}
+
+.kb-status {
+  font-size: 0.78rem;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  line-height: 1.4;
+}
+
+.kb-add-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.kb-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 /* Toasts */
 .toast-stack {
   position: fixed;

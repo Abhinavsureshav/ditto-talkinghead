@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import io
 import json
 import os
+from pathlib import Path
 import re
 from typing import Any, AsyncIterator, Callable
 import wave
@@ -14,12 +15,21 @@ import wave
 import httpx
 import numpy as np
 
+from app.server.knowledge_base import KnowledgeBase
 from app.server.tts_service import synthesize_text_stream
 
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+kb = KnowledgeBase(
+    default_json_path=REPO_ROOT / "app" / "data" / "knowledge_base.json",
+    custom_dir=REPO_ROOT / "tmp" / "uploads" / "kb",
+)
+
+
 DEFAULT_SYSTEM_PROMPT = (
-    "You are a warm, intelligent, realistic AI avatar assistant. "
-    "Respond naturally in clear spoken English in 1 to 3 concise sentences. "
+    "You are a helpful, realistic AI tutor and avatar assistant grounded in the provided knowledge base "
+    "(SCERT Kerala Standard IX Social Science I). "
+    "Answer accurately in 1 to 2 clear, concise spoken sentences. "
     "Avoid markdown formatting, bullet lists, or emojis because your reply is spoken aloud."
 )
 
@@ -186,15 +196,22 @@ async def transcribe_audio(
 
 def _fallback_reply(user_text: str) -> str:
     low = user_text.lower().strip()
+    kb_ans = kb.concise_fallback_answer(user_text)
+    if kb_ans:
+        return kb_ans
     if any(g in low for g in ("hello", "hi", "hey")):
-        return "Hello! I am your real-time Ditto avatar running on a remote cloud GPU. How can I help you today?"
+        return (
+            "Hello! I am your real-time Ditto tutor with the Class 9 Social Science knowledge base loaded. "
+            "Ask me anything from the textbook or add a Gemini key for open-ended chat."
+        )
     if "how are you" in low:
-        return "I am doing great and streaming live from the cloud GPU! Ask me anything or try switching avatars and voices."
+        return "I am doing great and ready to help you study Social Science or chat live!"
     if "who are you" in low or "your name" in low:
-        return "I am a real-time interactive AI avatar powered by Ditto Talking Head and cloud GPU inference."
+        return "I am your interactive AI avatar powered by Ditto Talking Head and the SCERT Class 9 Social Science knowledge base."
     return (
-        f"I heard you say: {user_text}. "
-        "To unlock full generative answers, add a free Groq or Gemini API key in your environment variables."
+        f"I couldn't find an exact match for '{user_text}' in the loaded knowledge base. "
+        "Try asking about the Stone Age, Jainism, Buddhism, Maurya Kingdom, Gupta land grants, Indian Constitution, or Demographic Trends, "
+        "or paste a free Gemini API key in AI Settings."
     )
 
 
@@ -202,44 +219,59 @@ async def stream_llm_tokens(
     messages: list[dict[str, str]],
     provider: str | None = None,
     model: str | None = None,
+    api_key_override: str | None = None,
 ) -> AsyncIterator[str]:
-    """Stream assistant response tokens from Groq, Gemini, OpenAI, or free fallback."""
+    """Stream assistant response tokens from Groq, Gemini, OpenAI, or KB-grounded fallback."""
     chosen = (provider or get_provider_status()["llm_default"]).lower()
 
     if chosen == "fallback":
-        reply = _fallback_reply(messages[-1]["content"] if messages else "")
-        for word in reply.split(" "):
-            yield word + " "
-            await asyncio.sleep(0.01)
+        user_query = messages[-1]["content"] if messages else ""
+        yield _fallback_reply(user_query)
         return
 
+    override = (api_key_override or "").strip()
     if chosen == "groq":
-        api_key = os.getenv("GROQ_API_KEY", "").strip()
+        api_key = override or os.getenv("GROQ_API_KEY", "").strip()
         url = "https://api.groq.com/openai/v1/chat/completions"
         mdl = model or os.getenv("LLM_MODEL", "llama-3.3-70b-versatile")
     elif chosen == "gemini":
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        api_key = override or os.getenv("GEMINI_API_KEY", "").strip()
         url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
         mdl = model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
     elif chosen == "openai":
-        api_key = os.getenv("OPENAI_API_KEY", "").strip()
+        api_key = override or os.getenv("OPENAI_API_KEY", "").strip()
         url = "https://api.openai.com/v1/chat/completions"
         mdl = model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
     else:
         raise ValueError(f"Unsupported LLM provider: {chosen}")
 
     if not api_key:
-        reply = _fallback_reply(messages[-1]["content"] if messages else "")
-        for word in reply.split(" "):
-            yield word + " "
+        yield _fallback_reply(messages[-1]["content"] if messages else "")
         return
+
+    # Inject retrieved Knowledge Base passages cleanly into the request messages
+    user_query = messages[-1]["content"] if messages else ""
+    hits = kb.search(user_query, top_k=3)
+    req_messages = list(messages)
+    if hits:
+        kb_context = "\n\n".join(
+            f"[{h['chapter']} - {h['title']}]\n{h['content']}" for h in hits
+        )
+        req_messages = [
+            req_messages[0],
+            {
+                "role": "system",
+                "content": f"Relevant Knowledge Base excerpts:\n{kb_context}",
+            },
+            *req_messages[1:],
+        ]
 
     payload = {
         "model": mdl,
-        "messages": messages,
+        "messages": req_messages,
         "stream": True,
-        "temperature": 0.7,
-        "max_tokens": 220,
+        "temperature": 0.5,
+        "max_tokens": 180,
     }
 
     async with httpx.AsyncClient(timeout=60.0) as client:
@@ -279,6 +311,7 @@ async def stream_llm_to_tts_audio(
     on_text_delta: Callable[[str], Any] | None = None,
     on_full_reply: Callable[[str], Any] | None = None,
     cancel_event: asyncio.Event | None = None,
+    api_key_override: str | None = None,
 ) -> AsyncIterator[np.ndarray]:
     """Stream LLM tokens -> split into natural sentences -> stream 16 kHz TTS chunks."""
     session.append("user", user_text)
@@ -290,7 +323,12 @@ async def stream_llm_to_tts_audio(
     async def _produce_sentences() -> None:
         buf = ""
         try:
-            async for token in stream_llm_tokens(messages, provider=llm_provider, model=llm_model):
+            async for token in stream_llm_tokens(
+                messages,
+                provider=llm_provider,
+                model=llm_model,
+                api_key_override=api_key_override,
+            ):
                 if cancel_event is not None and cancel_event.is_set():
                     break
                 full_reply_parts.append(token)

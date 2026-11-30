@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -29,6 +29,7 @@ load_dotenv(REPO_ROOT / "app" / "cloud" / ".env")
 from app.server.ai_pipeline import (
     ConversationSession,
     get_provider_status,
+    kb,
     stream_llm_to_tts_audio,
     transcribe_audio,
 )
@@ -110,6 +111,49 @@ async def get_avatar_preview(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+@app.get("/api/avatar/idle_loop")
+async def get_avatar_idle_loop(
+    name: str = Query("custom_character.jpg"),
+    max_size: int = Query(720, ge=256, le=1920),
+) -> Response:
+    try:
+        blob = await manager.get_idle_loop_blob_async(name, max_size=max_size)
+        return Response(content=blob, media_type="application/octet-stream")
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/kb")
+async def get_kb_status() -> dict[str, Any]:
+    return kb.status()
+
+
+@app.post("/api/kb/text")
+async def add_kb_text(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    title = str(payload.get("title") or "Custom Notes").strip()
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Text content cannot be empty.")
+    added = kb.add_text(title=title, text=text)
+    return {"added_chunks": added, **kb.status()}
+
+
+@app.post("/api/kb/upload")
+async def upload_kb_file(file: UploadFile = File(...)) -> dict[str, Any]:
+    try:
+        data = await file.read()
+        added = kb.add_file_bytes(file.filename or "notes.txt", data)
+        return {"filename": file.filename, "added_chunks": added, **kb.status()}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/kb/custom")
+async def clear_kb_custom() -> dict[str, Any]:
+    removed = kb.clear_custom()
+    return {"removed_chunks": removed, **kb.status()}
+
+
 @app.post("/api/upload/avatar")
 async def upload_avatar(file: UploadFile = File(...)) -> dict[str, str]:
     try:
@@ -181,6 +225,7 @@ async def ws_avatar(websocket: WebSocket) -> None:
         llm_model: str | None,
         tts_provider: str | None,
         tts_voice: str | None,
+        api_key_override: str | None = None,
     ) -> None:
         try:
             await send_json_safe({"type": "transcript", "role": "user", "text": user_text})
@@ -202,6 +247,7 @@ async def ws_avatar(websocket: WebSocket) -> None:
                 on_text_delta=_on_delta,
                 on_full_reply=_on_reply,
                 cancel_event=cancel_event,
+                api_key_override=api_key_override,
             )
             summary = await manager.stream_audio_chunks(
                 audio_stream, cfg, cancel_event, send_binary_safe, send_json_safe
@@ -372,6 +418,7 @@ async def ws_avatar(websocket: WebSocket) -> None:
                         data.get("llm_model"),
                         data.get("tts_provider"),
                         data.get("voice"),
+                        api_key_override=data.get("api_key"),
                     )
 
                 active_task = asyncio.create_task(_chat())
@@ -404,6 +451,7 @@ async def ws_avatar(websocket: WebSocket) -> None:
                             data.get("llm_model"),
                             data.get("tts_provider"),
                             data.get("voice"),
+                            api_key_override=data.get("api_key"),
                         )
                     except Exception as exc:
                         await send_json_safe({"type": "error", "message": str(exc)})

@@ -68,7 +68,7 @@ def float32_to_pcm16_bytes(audio_f32: np.ndarray) -> bytes:
 class StreamConfig:
     avatar_name: str = "custom_character.jpg"
     max_size: int = 720
-    sampling_timesteps: int = 8
+    sampling_timesteps: int = 6
     overlap_v2: int = 70
     jpeg_quality: int = 85
 
@@ -101,6 +101,7 @@ class DittoSessionManager:
         self._gpu_lock = asyncio.Lock()
         self._init_error: str | None = None
         self._idle_cache: dict[tuple[str, int, int], bytes] = {}
+        self._idle_loop_cache: dict[tuple[str, int, int], bytes] = {}
         self._startup_ts = time.time()
 
     def initialize(self) -> None:
@@ -109,8 +110,13 @@ class DittoSessionManager:
         self.sdk = RealtimeStreamSDK(self.cfg_pkl, self.data_root)
         if Path(self.default_avatar).is_file():
             default_max = int(os.getenv("DITTO_DEFAULT_MAX_SIZE", "720"))
+            avatar_name = Path(self.default_avatar).name
             self.sdk.get_cached_source_info(self.default_avatar, max_size=default_max)
-            self.get_idle_jpeg(Path(self.default_avatar).name, max_size=default_max)
+            self.get_idle_jpeg(avatar_name, max_size=default_max)
+            try:
+                self.get_idle_loop_blob(avatar_name, max_size=default_max)
+            except Exception as exc:
+                print(f"[DittoSessionManager] Idle loop prewarm skipped: {exc}", flush=True)
         elapsed = time.perf_counter() - t0
         print(f"[DittoSessionManager] Ready in {elapsed:.2f}s (data_root={self.data_root})", flush=True)
 
@@ -206,8 +212,11 @@ class DittoSessionManager:
             raise ValueError(f"Unsupported avatar format: {safe_name}")
         target = self.upload_avatar_dir / safe_name
         target.write_bytes(content)
+        target_str = str(target)
+        self._idle_cache = {k: v for k, v in self._idle_cache.items() if k[0] != target_str}
+        self._idle_loop_cache = {k: v for k, v in self._idle_loop_cache.items() if k[0] != target_str}
         if self.sdk is not None:
-            self.sdk.get_cached_source_info(str(target), max_size=720)
+            self.sdk.get_cached_source_info(target_str, max_size=720)
         return target
 
     def save_uploaded_audio(self, filename: str, content: bytes) -> Path:
@@ -238,6 +247,44 @@ class DittoSessionManager:
         self._idle_cache[key] = jpeg_bytes
         return jpeg_bytes
 
+    def get_idle_loop_blob(
+        self, avatar_name: str, max_size: int = 720, jpeg_quality: int = 80
+    ) -> bytes:
+        """Return a binary bundle [uint32 count][uint32 len_i, jpegBytes_i...] for idle blink/sway."""
+        avatar_path = str(self.resolve_avatar_path(avatar_name))
+        key = (avatar_path, int(max_size), int(jpeg_quality))
+        if key in self._idle_loop_cache:
+            return self._idle_loop_cache[key]
+
+        if self.sdk is not None:
+            frames = self.sdk.render_idle_loop_jpegs(
+                avatar_path, max_size=max_size, jpeg_quality=jpeg_quality, num_frames=64
+            )
+        else:
+            frames = [self.get_idle_jpeg(avatar_name, max_size=max_size, jpeg_quality=jpeg_quality)]
+
+        parts = [struct.pack(">I", len(frames))]
+        for frame in frames:
+            parts.append(struct.pack(">I", len(frame)))
+            parts.append(frame)
+        blob = b"".join(parts)
+        self._idle_loop_cache[key] = blob
+        return blob
+
+    async def get_idle_loop_blob_async(
+        self, avatar_name: str, max_size: int = 720, jpeg_quality: int = 80
+    ) -> bytes:
+        """Async wrapper acquiring _gpu_lock before rendering uncached idle loop frames."""
+        avatar_path = str(self.resolve_avatar_path(avatar_name))
+        key = (avatar_path, int(max_size), int(jpeg_quality))
+        if key in self._idle_loop_cache:
+            return self._idle_loop_cache[key]
+        async with self._gpu_lock:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(
+                None, self.get_idle_loop_blob, avatar_name, max_size, jpeg_quality
+            )
+
     async def stream_audio_chunks(
         self,
         audio_iter: AsyncIterator[np.ndarray],
@@ -255,6 +302,20 @@ class DittoSessionManager:
             raise RuntimeError("Ditto SDK is not initialized.")
 
         avatar_path = str(self.resolve_avatar_path(cfg.avatar_name))
+        audio_ait = audio_iter.__aiter__()
+
+        async def _next_nonempty_chunk() -> np.ndarray | None:
+            while not cancel_event.is_set():
+                try:
+                    chunk = await audio_ait.__anext__()
+                except StopAsyncIteration:
+                    return None
+                if len(chunk) > 0:
+                    return chunk
+            return None
+
+        # Start fetching the first LLM+TTS audio chunk concurrently with GPU warmup
+        first_chunk_task = asyncio.create_task(_next_nonempty_chunk())
 
         async with self._gpu_lock:
             sdk = self.sdk
@@ -277,6 +338,17 @@ class DittoSessionManager:
 
             await loop.run_in_executor(None, _prepare_sdk)
             if cancel_event.is_set():
+                first_chunk_task.cancel()
+                try:
+                    await first_chunk_task
+                except BaseException:
+                    pass
+                aclose = getattr(audio_ait, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except BaseException:
+                        pass
                 await loop.run_in_executor(None, sdk.abort)
                 return {"frames": 0, "wall_s": 0.0, "fps": 0.0, "ttff_ms": 0.0, "cancelled": True}
 
@@ -325,28 +397,39 @@ class DittoSessionManager:
             feeder_thread = threading.Thread(target=_audio_feeder, daemon=True)
             feeder_thread.start()
 
-            async def _feed_async() -> None:
+            async def _push_audio_chunk(audio_f32: np.ndarray) -> None:
                 nonlocal total_input_samples
+                pcm_bytes = float32_to_pcm16_bytes(audio_f32)
+                with pcm_lock:
+                    pcm_buffer.extend(pcm_bytes)
+                    total_input_samples += len(audio_f32)
+                for window in chunker.push(audio_f32):
+                    if cancel_event.is_set():
+                        break
+                    await loop.run_in_executor(None, chunk_in_q.put, window)
+
+            async def _feed_async() -> None:
                 try:
-                    async for audio_f32 in audio_iter:
-                        if cancel_event.is_set():
-                            break
-                        if len(audio_f32) == 0:
-                            continue
-                        pcm_bytes = float32_to_pcm16_bytes(audio_f32)
-                        with pcm_lock:
-                            pcm_buffer.extend(pcm_bytes)
-                            total_input_samples += len(audio_f32)
-                        for window in chunker.push(audio_f32):
-                            if cancel_event.is_set():
+                    first_chunk = await first_chunk_task
+                    if first_chunk is not None and not cancel_event.is_set():
+                        await _push_audio_chunk(first_chunk)
+                        while not cancel_event.is_set():
+                            audio_f32 = await _next_nonempty_chunk()
+                            if audio_f32 is None:
                                 break
-                            await loop.run_in_executor(None, chunk_in_q.put, window)
+                            await _push_audio_chunk(audio_f32)
                     if not cancel_event.is_set():
                         for window in chunker.flush():
                             if cancel_event.is_set():
                                 break
                             await loop.run_in_executor(None, chunk_in_q.put, window)
                 finally:
+                    aclose = getattr(audio_ait, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            await aclose()
+                        except BaseException:
+                            pass
                     audio_finished.set()
                     await loop.run_in_executor(None, chunk_in_q.put, None)
 

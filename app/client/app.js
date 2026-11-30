@@ -10,9 +10,10 @@
 
   const SYNC_PRESETS = {
     low: { startFrames: 12, rebufferFrames: 16, waitTurn: false },
-    auto: { startFrames: 40, rebufferFrames: 40, waitTurn: false },
+    auto: { startFrames: 18, rebufferFrames: 24, waitTurn: false },
     smooth: { startFrames: 180, rebufferFrames: 90, waitTurn: true },
   };
+  const LS_API_KEY = "ditto_session_api_key";
 
   // DOM helpers
   const $ = (id) => document.getElementById(id);
@@ -69,7 +70,14 @@
     sttSelect: $("sttSelect"),
     sttHint: $("sttHint"),
     llmSelect: $("llmSelect"),
+    apiKeyInput: $("apiKeyInput"),
     voiceSelect: $("voiceSelect"),
+    kbUploadInput: $("kbUploadInput"),
+    kbStatusBox: $("kbStatusBox"),
+    kbTitleInput: $("kbTitleInput"),
+    kbTextInput: $("kbTextInput"),
+    kbAddTextBtn: $("kbAddTextBtn"),
+    kbClearBtn: $("kbClearBtn"),
     jpegQualityRange: $("jpegQualityRange"),
     jpegQualityVal: $("jpegQualityVal"),
     toastStack: $("toastStack"),
@@ -91,6 +99,10 @@
     pingTimer: null,
     lastConfigSent: null,
     idleHoldBitmap: null,
+    idleLoopFrames: [],
+    idleLoopKey: "",
+    idleLoopStartMs: 0,
+    serverProviders: null,
   };
 
   // -------------------------
@@ -267,6 +279,7 @@
       this._rafId = null;
       this._drawGeneration = 0;
       this._audioGen = 0;
+      this._lastIdleFrameIdx = -1;
       this._startRaf();
     }
 
@@ -356,7 +369,12 @@
             bmp.close();
             return;
           }
-          if (!this.workletPlaying && this.activeSources.size === 0 && this.scheduledVideo.length === 0) {
+          if (
+            !this.workletPlaying &&
+            this.activeSources.size === 0 &&
+            this.scheduledVideo.length === 0 &&
+            state.idleLoopFrames.length <= 1
+          ) {
             this.drawBitmap(bmp);
           }
           if (state.idleHoldBitmap) state.idleHoldBitmap.close();
@@ -511,8 +529,10 @@
       this.turnEnded = false;
       this.hasStartedBurst = false;
       this.onIdleCallback = null;
+      this._lastIdleFrameIdx = -1;
+      state.idleLoopStartMs = 0;
       els.bufVal.textContent = "0 ms";
-      if (state.idleHoldBitmap) {
+      if (state.idleHoldBitmap && state.idleLoopFrames.length <= 1) {
         this.drawBitmap(state.idleHoldBitmap);
       }
     }
@@ -588,6 +608,28 @@
             this._maybeNotifyIdle();
           }
         }
+
+        const isIdleVisual =
+          !this.workletPlaying &&
+          this.activeSources.size === 0 &&
+          this.scheduledVideo.length === 0 &&
+          this.incoming.length === 0 &&
+          state.avatarState !== "speaking";
+        if (isIdleVisual && state.idleLoopFrames.length > 1) {
+          if (!state.idleLoopStartMs) {
+            state.idleLoopStartMs = performance.now();
+          }
+          const idx =
+            Math.floor((performance.now() - state.idleLoopStartMs) / (1000 / 24)) %
+            state.idleLoopFrames.length;
+          if (idx !== this._lastIdleFrameIdx) {
+            this._lastIdleFrameIdx = idx;
+            this.drawBitmap(state.idleLoopFrames[idx]);
+          }
+        } else {
+          this._lastIdleFrameIdx = -1;
+          state.idleLoopStartMs = 0;
+        }
         this._rafId = requestAnimationFrame(tick);
       };
       this._rafId = requestAnimationFrame(tick);
@@ -612,6 +654,7 @@
     els.ttsOnlyBtn.disabled = disabled;
     els.sendChatBtn.disabled = disabled;
     els.playAudioBtn.disabled = disabled;
+    if (els.kbAddTextBtn) els.kbAddTextBtn.disabled = disabled;
   }
 
   function setAvatarState(nextState) {
@@ -628,17 +671,18 @@
   }
 
   function getSelectedQuality() {
-    const [maxStr, stepsStr] = (els.qualityPreset.value || "720:10").split(":");
+    const [maxStr, stepsStr] = (els.qualityPreset.value || "720:6").split(":");
     return {
       max_size: Number(maxStr) || 720,
-      sampling_timesteps: Number(stepsStr) || 10,
+      sampling_timesteps: Number(stepsStr) || 6,
       jpeg_quality: Number(els.jpegQualityRange.value) || 85,
     };
   }
 
   function buildCommonPayload() {
     const q = getSelectedQuality();
-    return {
+    const apiKey = els.apiKeyInput ? els.apiKeyInput.value.trim() : "";
+    const payload = {
       avatar: els.avatarSelect.value || "custom_character.jpg",
       max_size: q.max_size,
       sampling_timesteps: q.sampling_timesteps,
@@ -648,6 +692,10 @@
       voice: els.voiceSelect.value || "en-US-JennyNeural",
       stt_provider: els.sttSelect.value || "local",
     };
+    if (apiKey) {
+      payload.api_key = apiKey;
+    }
+    return payload;
   }
 
   function sendWsJson(obj) {
@@ -661,14 +709,117 @@
 
   function sendInitConfig() {
     if (!state.connected) return;
-    sendWsJson({ type: "init", ...buildCommonPayload() });
+    const payload = buildCommonPayload();
+    sendWsJson({ type: "init", ...payload });
     updateAvatarPreviewThumb();
+    loadIdleLoop(payload.avatar, payload.max_size);
   }
 
   function updateAvatarPreviewThumb() {
     const name = els.avatarSelect.value;
     if (!state.httpBase || !name) return;
     els.avatarPreviewImg.src = `${state.httpBase}/api/avatar/preview?name=${encodeURIComponent(name)}&max_size=512`;
+  }
+
+  async function loadIdleLoop(avatarName, maxSize) {
+    if (!state.httpBase || !avatarName) return;
+    const key = `${state.httpBase}|${avatarName}|${maxSize}`;
+    if (state.idleLoopKey === key && state.idleLoopFrames.length > 1) return;
+    state.idleLoopKey = key;
+    try {
+      const resp = await fetch(
+        `${state.httpBase}/api/avatar/idle_loop?name=${encodeURIComponent(avatarName)}&max_size=${maxSize}`
+      );
+      if (!resp.ok) return;
+      const buf = await resp.arrayBuffer();
+      if (state.idleLoopKey !== key || buf.byteLength < 8) return;
+      const view = new DataView(buf);
+      const count = view.getUint32(0, false);
+      let offset = 4;
+      const bitmapPromises = [];
+      for (let i = 0; i < count && offset + 4 <= buf.byteLength; i++) {
+        const len = view.getUint32(offset, false);
+        offset += 4;
+        if (offset + len > buf.byteLength) break;
+        const blob = new Blob([buf.slice(offset, offset + len)], { type: "image/jpeg" });
+        offset += len;
+        bitmapPromises.push(createImageBitmap(blob));
+      }
+      const bitmaps = await Promise.all(bitmapPromises);
+      if (state.idleLoopKey !== key) {
+        for (const bmp of bitmaps) bmp.close();
+        return;
+      }
+      for (const oldBmp of state.idleLoopFrames) oldBmp.close();
+      state.idleLoopFrames = bitmaps;
+      state.idleLoopStartMs = performance.now();
+    } catch (_) {}
+  }
+
+  function detectKeyProvider(apiKey) {
+    const k = (apiKey || "").trim();
+    if (!k) return null;
+    if (k.startsWith("AIza")) return "gemini";
+    if (k.startsWith("gsk_")) return "groq";
+    if (k.startsWith("sk-")) return "openai";
+    return "any";
+  }
+
+  function renderLlmOptions(autoSelectFromKey = false) {
+    const prov = state.serverProviders;
+    if (!prov) return;
+    const key = els.apiKeyInput ? els.apiKeyInput.value.trim() : "";
+    const detected = detectKeyProvider(key);
+    const prevValue = els.llmSelect.value;
+
+    els.llmSelect.innerHTML = "";
+    for (const p of prov.llm_providers || []) {
+      const byokEnabled =
+        detected === "any"
+          ? ["gemini", "groq", "openai"].includes(p.id)
+          : detected === p.id;
+      const usable = Boolean(p.configured || byokEnabled);
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = usable
+        ? byokEnabled && !p.configured
+          ? `${p.label} (session key)`
+          : p.label
+        : `${p.label} (no key)`;
+      opt.disabled = !usable;
+      els.llmSelect.appendChild(opt);
+    }
+
+    if (
+      autoSelectFromKey &&
+      detected &&
+      detected !== "any" &&
+      (prevValue === "fallback" || !prevValue)
+    ) {
+      els.llmSelect.value = detected;
+    } else if ([...els.llmSelect.options].some((o) => o.value === prevValue && !o.disabled)) {
+      els.llmSelect.value = prevValue;
+    } else if (prov.llm_default) {
+      els.llmSelect.value = prov.llm_default;
+    }
+  }
+
+  async function refreshKbStatus() {
+    if (!state.httpBase || !els.kbStatusBox) return;
+    try {
+      const resp = await fetch(`${state.httpBase}/api/kb`);
+      if (!resp.ok) return;
+      const kb = await resp.json();
+      const sourceNames = (kb.sources || []).map((s) =>
+        typeof s === "string" ? s : `${s.name} (${s.chunks})`
+      );
+      const srcPreview = sourceNames.slice(0, 4).join(" · ");
+      const extra = sourceNames.length > 4 ? ` +${sourceNames.length - 4} more` : "";
+      els.kbStatusBox.innerHTML =
+        `<strong>${kb.total_chunks || 0} chunks active</strong> ` +
+        `(${kb.builtin_chunks || 0} built-in · ${kb.custom_chunks || 0} custom)<br>` +
+        `<span class="hint">${srcPreview}${extra}</span>`;
+    } catch (_) {}
   }
 
   async function loadMetadata() {
@@ -701,6 +852,8 @@
       els.avatarSelect.value = prevAvatar;
     }
     updateAvatarPreviewThumb();
+    const q = getSelectedQuality();
+    loadIdleLoop(els.avatarSelect.value || "custom_character.jpg", q.max_size);
 
     const audData = await audRes.json();
     els.audioSelect.innerHTML = "";
@@ -712,15 +865,9 @@
     }
 
     const prov = await provRes.json();
-    els.llmSelect.innerHTML = "";
-    for (const p of prov.llm_providers || []) {
-      const opt = document.createElement("option");
-      opt.value = p.id;
-      opt.textContent = p.configured ? p.label : `${p.label} (no key)`;
-      opt.disabled = !p.configured;
-      els.llmSelect.appendChild(opt);
-    }
-    if (prov.llm_default) els.llmSelect.value = prov.llm_default;
+    state.serverProviders = prov;
+    renderLlmOptions(true);
+    refreshKbStatus();
 
     els.sttSelect.innerHTML = "";
     for (const p of prov.stt_providers || []) {
@@ -1341,6 +1488,89 @@
     if (file) uploadAsset(file, "/api/upload/audio", els.audioSelect);
     e.target.value = "";
   });
+
+  if (els.apiKeyInput) {
+    try {
+      const savedKey = localStorage.getItem(LS_API_KEY) || "";
+      if (savedKey) els.apiKeyInput.value = savedKey;
+    } catch (_) {}
+    els.apiKeyInput.addEventListener("input", () => {
+      try {
+        const val = els.apiKeyInput.value.trim();
+        if (val) localStorage.setItem(LS_API_KEY, val);
+        else localStorage.removeItem(LS_API_KEY);
+      } catch (_) {}
+      renderLlmOptions(true);
+    });
+  }
+
+  if (els.kbUploadInput) {
+    els.kbUploadInput.addEventListener("change", async (e) => {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = "";
+      if (!file) return;
+      if (!state.httpBase) {
+        showToast("Connect to backend before uploading KB files.", "error");
+        return;
+      }
+      const form = new FormData();
+      form.append("file", file);
+      try {
+        const resp = await fetch(`${state.httpBase}/api/kb/upload`, { method: "POST", body: form });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || "KB upload failed");
+        refreshKbStatus();
+        showToast(`Indexed ${data.added_chunks || 0} chunks from ${file.name}`, "success", 3200);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  }
+
+  if (els.kbAddTextBtn) {
+    els.kbAddTextBtn.addEventListener("click", async () => {
+      if (!state.httpBase) {
+        showToast("Connect to backend before adding notes.", "error");
+        return;
+      }
+      const title = (els.kbTitleInput.value || "").trim() || "Custom Note";
+      const text = (els.kbTextInput.value || "").trim();
+      if (!text) {
+        showToast("Enter note text first.", "error");
+        return;
+      }
+      try {
+        const resp = await fetch(`${state.httpBase}/api/kb/text`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title, text }),
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || "Failed to add KB note");
+        els.kbTitleInput.value = "";
+        els.kbTextInput.value = "";
+        refreshKbStatus();
+        showToast(`Added ${data.added_chunks || 0} chunks to Knowledge Base`, "success", 3000);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  }
+
+  if (els.kbClearBtn) {
+    els.kbClearBtn.addEventListener("click", async () => {
+      if (!state.httpBase) return;
+      try {
+        const resp = await fetch(`${state.httpBase}/api/kb/custom`, { method: "DELETE" });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || "Clear failed");
+        refreshKbStatus();
+        showToast(`Cleared ${data.removed_chunks || 0} custom chunks`, "success", 2600);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  }
 
   // Boot
   const initialUrl = resolveInitialBackendUrl();

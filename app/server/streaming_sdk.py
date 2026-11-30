@@ -553,6 +553,81 @@ class RealtimeStreamSDK(StreamSDK):
                 break
             time.sleep(0.005)
 
+    def render_idle_loop_jpegs(
+        self,
+        source_path: str,
+        max_size: int = 720,
+        jpeg_quality: int = 80,
+        num_frames: int = 64,
+    ) -> list[bytes]:
+        """Render a seamless Talking-Tom-style idle blink + subtle micro-sway loop."""
+        source_info, _ = self.get_cached_source_info(source_path, max_size=max_size)
+        is_image_flag = bool(source_info["is_image_flag"])
+        x_s_info = source_info["x_s_info_lst"][0]
+        f_s = source_info["f_s_lst"][0]
+        img_rgb = source_info["img_rgb_lst"][0]
+        M_c2o = source_info["M_c2o_lst"][0]
+
+        delta_eye_arr = self.default_kwargs.get("delta_eye_arr")
+        self.motion_stitch.setup(
+            N_d=num_frames,
+            use_d_keys=None,
+            relative_d=True,
+            drive_eye=False,
+            delta_eye_arr=None,
+            delta_eye_open_n=0,
+            fade_out_keys=(),
+            fade_type="",
+            flag_stitching=self.default_kwargs.get("flag_stitching", True),
+            is_image_flag=is_image_flag,
+            x_s_info=x_s_info,
+            d0=x_s_info,
+            ch_info=None,
+            overall_ctrl_info=None,
+        )
+
+        blink_start = max(0, min(num_frames - 16, 22))
+        eye_idx = [11, 13, 15, 16, 18]
+        frames: list[bytes] = []
+
+        for i in range(num_frames):
+            theta = 2.0 * math.pi * i / num_frames
+            x_d_info = {
+                k: (v.copy() if isinstance(v, np.ndarray) else v)
+                for k, v in x_s_info.items()
+            }
+            # Subtle breathing vertical translation (wraps smoothly over period)
+            if "t" in x_d_info and isinstance(x_d_info["t"], np.ndarray):
+                t_flat = x_d_info["t"].reshape(-1)
+                if len(t_flat) >= 2:
+                    t_flat[1] += np.float32(0.004 * math.sin(2.0 * theta))
+
+            # Natural 15-frame eye blink while leaving mouth keypoints untouched
+            if delta_eye_arr is not None and blink_start <= i < blink_start + len(delta_eye_arr):
+                b_idx = i - blink_start
+                exp_view = x_d_info["exp"].reshape(-1, 21, 3)
+                eye_delta = delta_eye_arr[b_idx].reshape(1, 21, 3)
+                exp_view[:, eye_idx, :] += eye_delta[:, eye_idx, :]
+
+            ctrl_kwargs = {
+                "delta_yaw": float(1.6 * math.sin(theta)),
+                "delta_pitch": float(0.9 * math.sin(2.0 * theta + 0.4)),
+                "delta_roll": float(1.1 * math.sin(theta + 1.0)),
+            }
+            x_s, x_d = self.motion_stitch(x_s_info, x_d_info, **ctrl_kwargs)
+            f_3d = self.warp_f3d(f_s, x_s, x_d)
+            render_img = self.decode_f3d(f_3d)
+            res_rgb = self.putback(img_rgb, render_img, M_c2o)
+            res_bgr = cv2.cvtColor(res_rgb, cv2.COLOR_RGB2BGR)
+            ok, buf = cv2.imencode(
+                ".jpg", res_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)]
+            )
+            if not ok:
+                raise RuntimeError(f"Failed to encode idle loop frame {i}: {source_path}")
+            frames.append(buf.tobytes())
+
+        return frames
+
     def abort(self) -> None:
         """Immediately stop worker threads (used for barge-in / interruption)."""
         self.stop_event.set()

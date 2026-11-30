@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Ditto Live — Real-Time Cloud AI Avatar</title>
-  <link rel="stylesheet" href="styles.css?v=4" />
+  <link rel="stylesheet" href="styles.css?v=5" />
 </head>
 <body>
   <div class="app-shell">
@@ -119,13 +119,13 @@
             <div class="preset-group">
               <label for="qualityPreset">Quality</label>
               <select id="qualityPreset" aria-label="Render quality preset">
-                <option value="720:6">Fast (720px · 6 steps)</option>
-                <option value="720:10" selected>Balanced (720px · 10 steps)</option>
-                <option value="1200:10">HD (1200px · 10 steps)</option>
+                <option value="720:6" selected>Fast (720px · 6 steps)</option>
+                <option value="720:8">Balanced (720px · 8 steps)</option>
+                <option value="1200:8">HD (1200px · 8 steps)</option>
               </select>
               <label for="syncModeSelect">Sync</label>
               <select id="syncModeSelect" aria-label="Audio-Video sync buffer">
-                <option value="auto" selected>Adaptive Sync (1.6s)</option>
+                <option value="auto" selected>Adaptive Sync (720ms)</option>
                 <option value="low">Low Latency (480ms)</option>
                 <option value="smooth">Smooth (Wait Turn)</option>
               </select>
@@ -226,6 +226,25 @@
             </div>
             <p class="hint">Stream any WAV/MP3 speech file directly through Ditto.</p>
           </div>
+
+          <div class="control-block">
+            <div class="block-head">
+              <h3>Knowledge Base</h3>
+              <label class="upload-link">
+                + Upload PDF/TXT
+                <input id="kbUploadInput" type="file" accept=".txt,.md,.pdf,.json" hidden />
+              </label>
+            </div>
+            <div id="kbStatusBox" class="kb-status">Connect to view indexed chapters &amp; notes.</div>
+            <div class="kb-add-box">
+              <input id="kbTitleInput" type="text" placeholder="Note title (optional)" aria-label="Knowledge note title" />
+              <textarea id="kbTextInput" rows="2" placeholder="Paste custom facts, Q&A, or notes for the avatar..."></textarea>
+              <div class="kb-actions">
+                <button id="kbClearBtn" class="btn btn-xs btn-ghost" type="button">Clear Custom</button>
+                <button id="kbAddTextBtn" class="btn btn-xs btn-secondary" type="button" disabled>Add Note</button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <!-- Tab 3: AI & Voice Providers -->
@@ -244,10 +263,19 @@
           <div class="control-block">
             <h3>Conversational LLM</h3>
             <select id="llmSelect" aria-label="LLM provider">
-              <option value="fallback">Built-in Offline Fallback (Free)</option>
+              <option value="fallback">Built-in Knowledge Fallback (Free)</option>
             </select>
+            <div class="api-key-box">
+              <label for="apiKeyInput" class="field-label">Optional API Key (Gemini / Groq / OpenAI)</label>
+              <input
+                id="apiKeyInput"
+                type="password"
+                autocomplete="off"
+                placeholder="AIza... (Gemini), gsk_... (Groq), or sk-..."
+              />
+            </div>
             <p class="hint">
-              Configured free/BYOK providers are detected automatically from the server environment.
+              Leave blank to answer directly from the built-in Knowledge Base at ₹0, or paste a browser-only Gemini/Groq key for generative chat.
             </p>
           </div>
 
@@ -273,6 +301,6 @@
     </main>
   </div>
 
-  <script src="app.js?v=4"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>
