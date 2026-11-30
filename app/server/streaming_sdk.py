@@ -20,7 +20,9 @@ from typing import Any
 
 import cv2
 import numpy as np
+import tensorrt as trt
 import torch
+from cuda import cudart
 
 from core.atomic_components.audio2motion import Audio2Motion
 from core.atomic_components.avatar_registrar import AvatarRegistrar, smooth_x_s_info_lst
@@ -32,7 +34,13 @@ from core.atomic_components.putback import PutBack
 from core.atomic_components.warp_f3d import WarpF3D
 from core.atomic_components.wav2feat import Wav2Feat
 from core.utils.blend import blend_images_cy
-from app.server.trt_optimizer import CudaDeviceGuard, FastTRTProxy
+from core.utils.tensorrt_utils import checkCudaErrors
+from app.server.trt_optimizer import (
+    CudaDeviceGuard,
+    FastTRTProxy,
+    ensure_cuda_device,
+    try_enable_peer_access,
+)
 from stream_pipeline_online import StreamSDK
 
 
@@ -147,23 +155,265 @@ class _TimedCallable:
         return getattr(self._fn, item)
 
 
+class GpuFeatureSlot:
+    """Pooled GPU device allocation passing warped 3D features without host/PCIe copies."""
+
+    __slots__ = ("_pool", "dev_ptr", "device_id", "shape", "dtype", "n_bytes", "_released")
+
+    def __init__(
+        self,
+        pool: "GpuFeaturePool",
+        dev_ptr: int,
+        device_id: int,
+        shape: tuple[int, ...],
+        dtype: Any,
+        n_bytes: int,
+    ) -> None:
+        self._pool = pool
+        self.dev_ptr = int(dev_ptr)
+        self.device_id = int(device_id)
+        self.shape = tuple(shape)
+        self.dtype = np.dtype(dtype)
+        self.n_bytes = int(n_bytes)
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        self._pool._return_ptr(self.dev_ptr, self.device_id, self.n_bytes)
+
+
+class GpuFeaturePool:
+    """Bounded FIFO pool of reusable CUDA device buffers on target decode GPU."""
+
+    def __init__(self, max_slots: int = 8) -> None:
+        self.max_slots = max(2, int(max_slots))
+        self._cond = threading.Condition()
+        self._free: list[int] = []
+        self._all: list[int] = []
+        self._in_use: set[int] = set()
+        self._device_id: int | None = None
+        self._n_bytes: int = 0
+        self._closed = False
+
+    def _free_all_locked(self) -> None:
+        ptrs = list(self._all)
+        dev = self._device_id
+        self._free.clear()
+        self._all.clear()
+        self._in_use.clear()
+        self._device_id = None
+        self._n_bytes = 0
+        if ptrs and dev is not None:
+            try:
+                with CudaDeviceGuard(dev):
+                    for ptr in ptrs:
+                        if ptr:
+                            cudart.cudaFree(ptr)
+            except Exception:
+                pass
+
+    def reopen(self) -> None:
+        with self._cond:
+            self._closed = False
+            self._cond.notify_all()
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+    def acquire(
+        self,
+        device_id: int,
+        shape: tuple[int, ...],
+        dtype: Any,
+        n_bytes: int,
+    ) -> GpuFeatureSlot | None:
+        device_id = int(device_id)
+        n_bytes = int(n_bytes)
+        with self._cond:
+            if (self._device_id is not None and self._device_id != device_id) or (
+                self._n_bytes > 0 and self._n_bytes != n_bytes
+            ):
+                if not self._in_use:
+                    self._free_all_locked()
+
+            while not self._closed:
+                if self._free:
+                    ptr = self._free.pop(0)
+                    self._in_use.add(ptr)
+                    return GpuFeatureSlot(self, ptr, device_id, shape, dtype, n_bytes)
+                if len(self._all) < self.max_slots:
+                    self._device_id = device_id
+                    self._n_bytes = n_bytes
+                    ensure_cuda_device(device_id)
+                    ptr = int(checkCudaErrors(cudart.cudaMalloc(n_bytes)))
+                    self._all.append(ptr)
+                    self._in_use.add(ptr)
+                    return GpuFeatureSlot(self, ptr, device_id, shape, dtype, n_bytes)
+                self._cond.wait(timeout=0.05)
+            return None
+
+    def _return_ptr(self, ptr: int, device_id: int, n_bytes: int) -> None:
+        with self._cond:
+            self._in_use.discard(ptr)
+            if device_id == self._device_id and n_bytes == self._n_bytes and ptr in self._all:
+                if ptr not in self._free:
+                    self._free.append(ptr)
+            else:
+                try:
+                    with CudaDeviceGuard(device_id):
+                        cudart.cudaFree(ptr)
+                except Exception:
+                    pass
+            self._cond.notify_all()
+
+    def __del__(self) -> None:
+        with self._cond:
+            self._free_all_locked()
+
+
+class FastWarpF3D:
+    """Runs WarpNetwork TRT while keeping 67 MB `f_3d` in GPU memory and caching static `f_s`."""
+
+    def __init__(
+        self,
+        base_warp: WarpF3D,
+        target_device_id: int,
+        pool: GpuFeaturePool,
+        enabled: bool = True,
+    ) -> None:
+        self._base = base_warp
+        self._target_device_id = int(target_device_id)
+        self._pool = pool
+        self._enabled = bool(enabled)
+        self._cached_fs_ref: np.ndarray | None = None
+
+    def reset_cache(self) -> None:
+        self._cached_fs_ref = None
+
+    def __call__(self, f_s: np.ndarray, x_s: np.ndarray, x_d: np.ndarray) -> Any:
+        warp_net = self._base.warp_net
+        proxy = getattr(warp_net, "model", None)
+        if (
+            not self._enabled
+            or warp_net.model_type != "tensorrt"
+            or not isinstance(proxy, FastTRTProxy)
+        ):
+            return self._base(f_s, x_s, x_d)
+
+        inputs = {"feature_3d": f_s, "kp_source": x_s, "kp_driving": x_d}
+        reuse_fs = f_s is self._cached_fs_ref
+        first_init = proxy.setup_partial(
+            inputs,
+            skip_copy_keys={"feature_3d"} if reuse_fs else None,
+        )
+        if first_init or not reuse_fs:
+            self._cached_fs_ref = f_s
+
+        inner = proxy._trt
+        can_zero_copy = (
+            "out" in inner.tensor_name_list
+            and inner.engine.get_tensor_location("out") == trt.TensorLocation.DEVICE
+        )
+        skip_h2d = None if (first_init or not reuse_fs) else {"feature_3d"}
+
+        if not can_zero_copy:
+            proxy.infer_selective(skip_h2d_keys=skip_h2d, skip_d2h_keys=None, sync=True)
+            return inner.buffer["out"][0].copy()
+
+        proxy.infer_selective(skip_h2d_keys=skip_h2d, skip_d2h_keys={"out"}, sync=False)
+        out_host, out_dev, out_bytes = inner.buffer["out"]
+        slot = self._pool.acquire(
+            self._target_device_id,
+            tuple(out_host.shape),
+            out_host.dtype,
+            int(out_bytes),
+        )
+        if slot is None:
+            # Aborted during shutdown; fall back safely
+            checkCudaErrors(cudart.cudaStreamSynchronize(proxy._stream))
+            return np.zeros(out_host.shape, dtype=out_host.dtype)
+
+        ensure_cuda_device(proxy.device_id)
+        if proxy.device_id == self._target_device_id:
+            checkCudaErrors(
+                cudart.cudaMemcpyAsync(
+                    slot.dev_ptr,
+                    out_dev,
+                    slot.n_bytes,
+                    cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice,
+                    stream=proxy._stream,
+                )
+            )
+        else:
+            checkCudaErrors(
+                cudart.cudaMemcpyPeerAsync(
+                    slot.dev_ptr,
+                    self._target_device_id,
+                    out_dev,
+                    proxy.device_id,
+                    slot.n_bytes,
+                    stream=proxy._stream,
+                )
+            )
+        checkCudaErrors(cudart.cudaStreamSynchronize(proxy._stream))
+        return slot
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._base, item)
+
+
 class FastDecodeF3D:
-    """Eliminates redundant intermediate copies/clip allocations in TRT SPADEDecoder."""
+    """Eliminates redundant host/PCIe copies and intermediate allocations in TRT SPADEDecoder."""
 
     def __init__(self, base_decode: DecodeF3D) -> None:
         self._base = base_decode
+        self._using_external_dev_ptr = False
 
-    def __call__(self, f_s: np.ndarray) -> np.ndarray:
+    def __call__(self, f_s: Any) -> np.ndarray:
         dec = self._base.decoder
         if dec.model_type != "tensorrt":
+            if isinstance(f_s, GpuFeatureSlot):
+                f_s.release()
+                raise RuntimeError("GpuFeatureSlot requires TensorRT decoder.")
             return self._base(f_s)
-        dec.model.setup({"feature": f_s})
-        dec.model.infer()
-        chw = dec.model.buffer["output"][0][0]
-        hwc = np.ascontiguousarray(np.transpose(chw, (1, 2, 0)), dtype=np.float32)
-        np.clip(hwc, 0.0, 1.0, out=hwc)
-        hwc *= np.float32(255.0)
-        return hwc
+
+        proxy = dec.model
+        if isinstance(f_s, GpuFeatureSlot):
+            try:
+                if isinstance(proxy, FastTRTProxy):
+                    ensure_cuda_device(proxy.device_id)
+                    proxy.ensure_io_layout({"feature": (f_s.shape, f_s.dtype)})
+                    proxy._trt.context.set_tensor_address("feature", f_s.dev_ptr)
+                    self._using_external_dev_ptr = True
+                    proxy.infer_selective(skip_h2d_keys={"feature"}, skip_d2h_keys=None, sync=True)
+                    chw = proxy.buffer["output"][0][0]
+                else:
+                    raise RuntimeError("GpuFeatureSlot requires FastTRTProxy decoder.")
+            finally:
+                f_s.release()
+        else:
+            if isinstance(proxy, FastTRTProxy):
+                ensure_cuda_device(proxy.device_id)
+                proxy.setup({"feature": f_s})
+                if self._using_external_dev_ptr and "feature" in proxy.buffer:
+                    dev_ptr = proxy.buffer["feature"][1]
+                    if dev_ptr is not None:
+                        proxy._trt.context.set_tensor_address("feature", dev_ptr)
+                    self._using_external_dev_ptr = False
+                proxy.infer()
+                chw = proxy.buffer["output"][0][0]
+            else:
+                dec.model.setup({"feature": f_s})
+                dec.model.infer()
+                chw = dec.model.buffer["output"][0][0]
+
+        np.clip(chw, 0.0, 1.0, out=chw)
+        chw *= np.float32(255.0)
+        return np.ascontiguousarray(np.transpose(chw, (1, 2, 0)), dtype=np.float32)
 
     def __getattr__(self, item: str) -> Any:
         return getattr(self._base, item)
@@ -230,7 +480,7 @@ def resolve_gpu_map(gpu_split: str | None, device_count: int) -> dict[str, int]:
             "warp_f3d": 0,
             "decode_f3d": 0,
         }
-    if mode in ("auto", "decode1"):
+    if mode == "decode1":
         return {
             "avatar_registrar": 0,
             "wav2feat": 0,
@@ -248,7 +498,7 @@ def resolve_gpu_map(gpu_split: str | None, device_count: int) -> dict[str, int]:
             "warp_f3d": 0,
             "decode_f3d": 1,
         }
-    if mode == "warp_decode1":
+    if mode in ("auto", "warp_decode1"):
         return {
             "avatar_registrar": 0,
             "wav2feat": 0,
@@ -303,6 +553,21 @@ class RealtimeStreamSDK(StreamSDK):
         _wrap_trt_tree(self.motion_stitch, self.gpu_map["motion_stitch"])
         _wrap_trt_tree(self.warp_f3d, self.gpu_map["warp_f3d"])
         _wrap_trt_tree(self.decode_f3d, self.gpu_map["decode_f3d"])
+
+        if self.gpu_map["warp_f3d"] != self.gpu_map["decode_f3d"]:
+            try_enable_peer_access(self.gpu_map["warp_f3d"], self.gpu_map["decode_f3d"])
+
+        zero_copy_enabled = (
+            os.getenv("DITTO_ZERO_COPY", "1").strip() not in {"0", "false", "no"}
+            and getattr(getattr(self.decode_f3d, "decoder", None), "model_type", None) == "tensorrt"
+        )
+        self._feature_pool = GpuFeaturePool(max_slots=int(os.getenv("DITTO_GPU_FEATURE_SLOTS", "8")))
+        self.warp_f3d = FastWarpF3D(
+            self.warp_f3d,
+            target_device_id=self.gpu_map["decode_f3d"],
+            pool=self._feature_pool,
+            enabled=zero_copy_enabled,
+        )
         self.decode_f3d = FastDecodeF3D(self.decode_f3d)
 
         self._avatar_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
@@ -402,6 +667,10 @@ class RealtimeStreamSDK(StreamSDK):
             print("=" * 50)
 
         self._enable_profiling(profile)
+        self._feature_pool.reopen()
+        warp_comp = self._orig_components.get("warp_f3d")
+        if hasattr(warp_comp, "reset_cache"):
+            warp_comp.reset_cache()
 
         self.max_size = kwargs.get("max_size", 1920)
         self.template_n_frames = kwargs.get("template_n_frames", -1)
@@ -636,6 +905,7 @@ class RealtimeStreamSDK(StreamSDK):
     def abort(self) -> None:
         """Immediately stop worker threads (used for barge-in / interruption)."""
         self.stop_event.set()
+        self._feature_pool.close()
         for q in (
             self.audio2motion_queue,
             self.motion_stitch_queue,
@@ -650,6 +920,15 @@ class RealtimeStreamSDK(StreamSDK):
                 pass
         for thread in self.thread_list:
             thread.join(timeout=2.0)
+        # Release any pooled GPU feature slots left in decode_f3d_queue during interruption
+        while True:
+            try:
+                rem = self.decode_f3d_queue.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(rem, (list, tuple)) and len(rem) >= 2 and isinstance(rem[1], GpuFeatureSlot):
+                rem[1].release()
+        self._feature_pool.reopen()
         try:
             self.frame_queue.put_nowait(None)
         except queue.Full:

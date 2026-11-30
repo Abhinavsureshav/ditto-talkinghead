@@ -30,6 +30,24 @@ def reset_thread_device_cache() -> None:
     _THREAD_LOCAL.cuda_device = None
 
 
+def try_enable_peer_access(src_dev: int, dst_dev: int) -> bool:
+    """Enable CUDA P2P access between two GPUs when supported by topology."""
+    if src_dev == dst_dev:
+        return True
+    try:
+        can = int(checkCudaErrors(cudart.cudaDeviceCanAccessPeer(int(dst_dev), int(src_dev))))
+        if not can:
+            return False
+        with CudaDeviceGuard(int(dst_dev)):
+            err = cudart.cudaDeviceEnablePeerAccess(int(src_dev), 0)[0]
+            # cudaErrorPeerAccessAlreadyEnabled == 704
+            if err.value not in (0, 704):
+                return False
+        return True
+    except Exception:
+        return False
+
+
 class CudaDeviceGuard:
     """Temporarily switch active CUDA device during engine creation."""
 
@@ -137,6 +155,46 @@ class FastTRTProxy:
         self._allocate_pinned_buffers()
         self._cached_sig = sig
 
+    def setup_partial(
+        self,
+        input_data: dict[str, np.ndarray],
+        skip_copy_keys: set[str] | None = None,
+    ) -> bool:
+        """Update only changing TRT inputs, skipping static tensors already on GPU.
+
+        Returns True if the full buffer layout was initialized/changed (so all
+        inputs still require H2D upload), or False if static keys remained valid.
+        """
+        ensure_cuda_device(self.device_id)
+        sig = tuple((name, tuple(data.shape), data.dtype) for name, data in input_data.items())
+        if sig != self._cached_sig or not self._trt.buffer:
+            self.setup(input_data)
+            return True
+
+        for name, data in input_data.items():
+            if skip_copy_keys and name in skip_copy_keys:
+                continue
+            dst = self._trt.buffer[name][0]
+            if data.dtype == dst.dtype and data.flags["C_CONTIGUOUS"]:
+                np.copyto(dst, data)
+            else:
+                np.copyto(dst, np.ascontiguousarray(data, dtype=dst.dtype))
+            if self._trt.engine.get_tensor_location(name) != trt.TensorLocation.DEVICE:
+                self._trt.context.set_tensor_address(name, dst.ctypes.data)
+        return False
+
+    def ensure_io_layout(self, shape_map: dict[str, tuple[tuple[int, ...], Any]]) -> None:
+        """Ensure static device/pinned buffers are allocated for expected input shapes."""
+        ensure_cuda_device(self.device_id)
+        sig = tuple((name, tuple(shape), np.dtype(dtype)) for name, (shape, dtype) in shape_map.items())
+        if sig == self._cached_sig and self._trt.buffer:
+            return
+        dummy_inputs = {name: np.empty(shape, dtype=dtype) for name, (shape, dtype) in shape_map.items()}
+        self._free_pinned()
+        self._trt.setup(dummy_inputs)
+        self._allocate_pinned_buffers()
+        self._cached_sig = sig
+
     def infer(self, stream: int | None = None) -> None:
         ensure_cuda_device(self.device_id)
         target_stream = self._stream if stream is None else stream
@@ -147,6 +205,64 @@ class FastTRTProxy:
         ensure_cuda_device(self.device_id)
         target_stream = self._stream if stream is None else stream
         self._trt.infer_async(stream=target_stream)
+
+    def infer_selective(
+        self,
+        skip_h2d_keys: set[str] | None = None,
+        skip_d2h_keys: set[str] | None = None,
+        sync: bool = True,
+        stream: int | None = None,
+    ) -> None:
+        """Execute TRT inference while skipping H2D/D2H transfers for GPU-resident tensors."""
+        ensure_cuda_device(self.device_id)
+        target_stream = self._stream if stream is None else stream
+        inner = self._trt
+
+        for name in inner.tensor_name_list:
+            if skip_h2d_keys and name in skip_h2d_keys:
+                continue
+            if (
+                inner.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT
+                and inner.engine.get_tensor_location(name) == trt.TensorLocation.DEVICE
+            ):
+                host_arr, dev_ptr, n_byte = inner.buffer[name]
+                cudart.cudaMemcpyAsync(
+                    dev_ptr,
+                    host_arr.ctypes.data,
+                    n_byte,
+                    cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
+                    stream=target_stream,
+                )
+
+        inner.context.execute_async_v3(target_stream)
+
+        for name in inner.output_allocator_map:
+            my_alloc = inner.context.get_output_allocator(name)
+            runtime_shape = my_alloc.shape
+            data_type = inner.engine.get_tensor_dtype(name)
+            host_buffer = np.empty(runtime_shape, dtype=trt.nptype(data_type))
+            device_buffer = my_alloc.address
+            n_bytes = trt.volume(runtime_shape) * data_type.itemsize
+            inner.buffer[name] = [host_buffer, device_buffer, n_bytes]
+
+        for name in inner.tensor_name_list:
+            if skip_d2h_keys and name in skip_d2h_keys:
+                continue
+            if (
+                inner.engine.get_tensor_mode(name) == trt.TensorIOMode.OUTPUT
+                and inner.engine.get_tensor_location(name) == trt.TensorLocation.DEVICE
+            ):
+                host_arr, dev_ptr, n_byte = inner.buffer[name]
+                cudart.cudaMemcpyAsync(
+                    host_arr.ctypes.data,
+                    dev_ptr,
+                    n_byte,
+                    cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                    stream=target_stream,
+                )
+
+        if sync:
+            checkCudaErrors(cudart.cudaStreamSynchronize(target_stream))
 
     def synchronize(self) -> None:
         ensure_cuda_device(self.device_id)

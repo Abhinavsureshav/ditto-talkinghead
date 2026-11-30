@@ -128,7 +128,7 @@ async def _decode_audio_stream_ffmpeg(
         await asyncio.gather(feed_task, read_task, return_exceptions=True)
         if proc.returncode is None:
             try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
+                await asyncio.wait_for(proc.wait(), timeout=0.5)
             except asyncio.TimeoutError:
                 proc.kill()
 
@@ -136,11 +136,31 @@ async def _decode_audio_stream_ffmpeg(
 async def _edge_mp3_stream(text: str, voice: str) -> AsyncIterator[bytes]:
     rate = os.getenv("EDGE_TTS_RATE", "+10%")
     communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate)
-    async for msg in communicate.stream():
-        if msg.get("type") == "audio":
-            data = msg.get("data")
-            if data:
-                yield data
+    ait = communicate.stream().__aiter__()
+    got_audio = False
+    try:
+        while True:
+            wait_s = 2.0 if got_audio else 12.0
+            try:
+                msg = await asyncio.wait_for(ait.__anext__(), timeout=wait_s)
+            except StopAsyncIteration:
+                break
+            except asyncio.TimeoutError:
+                if got_audio:
+                    break
+                raise
+            if msg.get("type") == "audio":
+                data = msg.get("data")
+                if data:
+                    got_audio = True
+                    yield data
+    finally:
+        aclose = getattr(ait, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
 
 
 async def _openai_tts_stream(text: str, voice: str) -> AsyncIterator[np.ndarray]:

@@ -9,8 +9,8 @@
   const AUDIO_SR = 16000;
 
   const SYNC_PRESETS = {
-    low: { startFrames: 12, rebufferFrames: 12, waitTurn: false },
-    auto: { startFrames: 28, rebufferFrames: 24, waitTurn: false },
+    low: { startFrames: 4, rebufferFrames: 6, waitTurn: false },
+    auto: { startFrames: 8, rebufferFrames: 10, waitTurn: false },
     smooth: { startFrames: 180, rebufferFrames: 90, waitTurn: true },
   };
   const LS_API_KEY = "ditto_session_api_key";
@@ -1470,7 +1470,13 @@
   });
 
   els.avatarSelect.addEventListener("change", sendInitConfig);
-  els.qualityPreset.addEventListener("change", sendInitConfig);
+  els.qualityPreset.addEventListener("change", () => {
+    player.autoBonusFrames = 0;
+    sendInitConfig();
+  });
+  els.syncModeSelect.addEventListener("change", () => {
+    player.autoBonusFrames = 0;
+  });
   els.jpegQualityRange.addEventListener("input", () => {
     els.jpegQualityVal.textContent = els.jpegQualityRange.value;
   });
