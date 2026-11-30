@@ -1,4 +1,4 @@
-"""Conversational AI pipeline powered end-to-end by Sarvam AI (STT -> LLM -> TTS)."""
+"""Conversational AI pipeline: STT -> streaming LLM -> sentence-chunked TTS."""
 
 from __future__ import annotations
 
@@ -25,8 +25,6 @@ kb = KnowledgeBase(
     custom_dir=REPO_ROOT / "tmp" / "uploads" / "kb",
 )
 
-SARVAM_STT_URL = "https://api.sarvam.ai/speech-to-text"
-SARVAM_CHAT_URL = "https://api.sarvam.ai/v1/chat/completions"
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are a helpful, realistic AI tutor and avatar assistant grounded in the provided knowledge base "
@@ -36,27 +34,6 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
-_FIRST_CLAUSE_SPLIT_RE = re.compile(r"(?<=[.!?,;:])\s+|\n+")
-_AI_HTTP_CLIENT: httpx.AsyncClient | None = None
-
-
-def _get_ai_http_client() -> httpx.AsyncClient:
-    global _AI_HTTP_CLIENT
-    if _AI_HTTP_CLIENT is None or _AI_HTTP_CLIENT.is_closed:
-        _AI_HTTP_CLIENT = httpx.AsyncClient(
-            timeout=60.0,
-            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
-        )
-    return _AI_HTTP_CLIENT
-
-
-def resolve_sarvam_api_key(api_key_override: str | None = None) -> str:
-    api_key = (api_key_override or "").strip() or os.getenv("SARVAM_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError(
-            "SARVAM_API_KEY is missing. Enter your Sarvam AI API key in AI & Voice settings or set SARVAM_API_KEY on the server."
-        )
-    return api_key
 
 
 def pcm16_to_wav_bytes(pcm16_bytes: bytes, sample_rate: int = 16000) -> bytes:
@@ -70,16 +47,49 @@ def pcm16_to_wav_bytes(pcm16_bytes: bytes, sample_rate: int = 16000) -> bytes:
 
 
 def get_provider_status() -> dict[str, Any]:
-    """Report Sarvam AI STT/LLM/TTS readiness without exposing API keys."""
-    sarvam_ok = bool(os.getenv("SARVAM_API_KEY", "").strip())
+    """Report configured STT/LLM/TTS providers without exposing API keys."""
+    groq_ok = bool(os.getenv("GROQ_API_KEY", "").strip())
+    openai_ok = bool(os.getenv("OPENAI_API_KEY", "").strip())
+    gemini_ok = bool(os.getenv("GEMINI_API_KEY", "").strip())
+    deepgram_ok = bool(os.getenv("DEEPGRAM_API_KEY", "").strip())
+
+    llm_pref = os.getenv("LLM_PROVIDER", "").strip().lower()
+    if not llm_pref:
+        if groq_ok:
+            llm_pref = "groq"
+        elif gemini_ok:
+            llm_pref = "gemini"
+        elif openai_ok:
+            llm_pref = "openai"
+        else:
+            llm_pref = "fallback"
+
+    stt_pref = os.getenv("STT_PROVIDER", "").strip().lower()
+    if not stt_pref:
+        if groq_ok:
+            stt_pref = "groq"
+        elif openai_ok:
+            stt_pref = "openai"
+        elif deepgram_ok:
+            stt_pref = "deepgram"
+        else:
+            stt_pref = "local"
+
     return {
-        "llm_default": "sarvam",
-        "stt_default": "sarvam",
+        "llm_default": llm_pref,
+        "stt_default": stt_pref,
         "llm_providers": [
-            {"id": "sarvam", "label": "Sarvam AI (sarvam-105b-conversations)", "configured": sarvam_ok},
+            {"id": "groq", "label": "Groq (Llama 3.3)", "configured": groq_ok},
+            {"id": "gemini", "label": "Google Gemini", "configured": gemini_ok},
+            {"id": "openai", "label": "OpenAI", "configured": openai_ok},
+            {"id": "fallback", "label": "Built-in Offline Fallback (Free)", "configured": True},
         ],
         "stt_providers": [
-            {"id": "sarvam", "label": "Sarvam AI Saaras v4 (STT)", "configured": sarvam_ok},
+            {"id": "local", "label": "Server Whisper (Free Offline)", "configured": True},
+            {"id": "browser", "label": "Browser Web Speech (Free)", "configured": True},
+            {"id": "groq", "label": "Groq Whisper", "configured": groq_ok},
+            {"id": "openai", "label": "OpenAI Whisper", "configured": openai_ok},
+            {"id": "deepgram", "label": "Deepgram", "configured": deepgram_ok},
         ],
     }
 
@@ -103,41 +113,106 @@ class ConversationSession:
         return [{"role": "system", "content": self.system_prompt}, *self.messages]
 
 
+_LOCAL_WHISPER_MODEL = None
+
+
+def _transcribe_local_whisper(pcm16_bytes: bytes, sample_rate: int) -> str:
+    global _LOCAL_WHISPER_MODEL
+    from faster_whisper import WhisperModel
+
+    if _LOCAL_WHISPER_MODEL is None:
+        model_size = os.getenv("LOCAL_WHISPER_MODEL", "tiny.en")
+        _LOCAL_WHISPER_MODEL = WhisperModel(model_size, device="cpu", compute_type="int8")
+
+    audio_f32 = np.frombuffer(pcm16_bytes, dtype="<i2").astype(np.float32) / 32768.0
+    if sample_rate != 16000 and len(audio_f32) > 0:
+        import librosa
+        audio_f32 = librosa.resample(audio_f32, orig_sr=sample_rate, target_sr=16000)
+    segments, _info = _LOCAL_WHISPER_MODEL.transcribe(audio_f32, beam_size=1, vad_filter=True)
+    return " ".join(seg.text.strip() for seg in segments).strip()
+
+
 async def transcribe_audio(
     pcm16_bytes: bytes,
     sample_rate: int = 16000,
     provider: str | None = None,
-    language_code: str | None = None,
-    api_key_override: str | None = None,
 ) -> str:
-    """Transcribe raw 16-bit mono PCM audio using Sarvam AI Saaras Speech-to-Text."""
+    """Transcribe raw 16-bit mono PCM audio using local Whisper or cloud STT."""
     if not pcm16_bytes:
         return ""
+    chosen = (provider or get_provider_status()["stt_default"]).lower()
+    if chosen == "local":
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, _transcribe_local_whisper, pcm16_bytes, sample_rate)
 
-    chosen = (provider or "sarvam").lower()
-    if chosen != "sarvam":
-        raise RuntimeError(f"Unsupported STT provider '{chosen}'; only 'sarvam' is enabled.")
-
-    api_key = resolve_sarvam_api_key(api_key_override)
     wav_bytes = pcm16_to_wav_bytes(pcm16_bytes, sample_rate)
-    stt_model = os.getenv("SARVAM_STT_MODEL", "saaras:v4").strip() or "saaras:v4"
-    lang = (language_code or os.getenv("SARVAM_STT_LANGUAGE", "unknown")).strip() or "unknown"
 
-    client = _get_ai_http_client()
-    resp = await client.post(
-        SARVAM_STT_URL,
-        headers={"api-subscription-key": api_key},
-        files={"file": ("mic.wav", wav_bytes, "audio/wav")},
-        data={
-            "model": stt_model,
-            "mode": "transcribe",
-            "language_code": lang,
-        },
-        timeout=45.0,
+    if chosen in ("groq", "openai"):
+        if chosen == "groq":
+            api_key = os.getenv("GROQ_API_KEY", "").strip()
+            url = "https://api.groq.com/openai/v1/audio/transcriptions"
+            model = os.getenv("GROQ_STT_MODEL", "whisper-large-v3-turbo")
+        else:
+            api_key = os.getenv("OPENAI_API_KEY", "").strip()
+            url = "https://api.openai.com/v1/audio/transcriptions"
+            model = os.getenv("OPENAI_STT_MODEL", "whisper-1")
+        if not api_key:
+            raise RuntimeError(f"STT provider '{chosen}' selected, but API key is not configured.")
+
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(
+                url,
+                headers={"Authorization": f"Bearer {api_key}"},
+                files={"file": ("mic.wav", wav_bytes, "audio/wav")},
+                data={"model": model},
+            )
+            resp.raise_for_status()
+            return resp.json().get("text", "").strip()
+
+    if chosen == "deepgram":
+        api_key = os.getenv("DEEPGRAM_API_KEY", "").strip()
+        if not api_key:
+            raise RuntimeError("DEEPGRAM_API_KEY is not configured.")
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(
+                "https://api.deepgram.com/v1/listen?model=nova-2&smart_format=true",
+                headers={"Authorization": f"Token {api_key}", "Content-Type": "audio/wav"},
+                content=wav_bytes,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            return (
+                data.get("results", {})
+                .get("channels", [{}])[0]
+                .get("alternatives", [{}])[0]
+                .get("transcript", "")
+                .strip()
+            )
+
+    raise RuntimeError(
+        "No server-side STT API key configured (use Browser Mic Speech-to-Text or set GROQ_API_KEY / OPENAI_API_KEY)."
     )
-    if resp.status_code >= 400:
-        raise RuntimeError(f"Sarvam STT error ({resp.status_code}): {resp.text}")
-    return resp.json().get("transcript", "").strip()
+
+
+def _fallback_reply(user_text: str) -> str:
+    low = user_text.lower().strip()
+    kb_ans = kb.concise_fallback_answer(user_text)
+    if kb_ans:
+        return kb_ans
+    if any(g in low for g in ("hello", "hi", "hey")):
+        return (
+            "Hello! I am your real-time Ditto tutor with the Class 9 Social Science knowledge base loaded. "
+            "Ask me anything from the textbook or add a Gemini key for open-ended chat."
+        )
+    if "how are you" in low:
+        return "I am doing great and ready to help you study Social Science or chat live!"
+    if "who are you" in low or "your name" in low:
+        return "I am your interactive AI avatar powered by Ditto Talking Head and the SCERT Class 9 Social Science knowledge base."
+    return (
+        f"I couldn't find an exact match for '{user_text}' in the loaded knowledge base. "
+        "Try asking about the Stone Age, Jainism, Buddhism, Maurya Kingdom, Gupta land grants, Indian Constitution, or Demographic Trends, "
+        "or paste a free Gemini API key in AI Settings."
+    )
 
 
 async def stream_llm_tokens(
@@ -146,17 +221,35 @@ async def stream_llm_tokens(
     model: str | None = None,
     api_key_override: str | None = None,
 ) -> AsyncIterator[str]:
-    """Stream assistant response tokens from Sarvam AI Chat Completions with KB grounding."""
-    chosen = (provider or "sarvam").lower()
-    if chosen != "sarvam":
-        raise ValueError(f"Unsupported LLM provider '{chosen}'; only 'sarvam' is enabled.")
+    """Stream assistant response tokens from Groq, Gemini, OpenAI, or KB-grounded fallback."""
+    chosen = (provider or get_provider_status()["llm_default"]).lower()
 
-    api_key = resolve_sarvam_api_key(api_key_override)
-    mdl = (
-        model or os.getenv("SARVAM_LLM_MODEL", "sarvam-105b-conversations")
-    ).strip() or "sarvam-105b-conversations"
+    if chosen == "fallback":
+        user_query = messages[-1]["content"] if messages else ""
+        yield _fallback_reply(user_query)
+        return
 
-    # Inject retrieved Knowledge Base passages into the request messages
+    override = (api_key_override or "").strip()
+    if chosen == "groq":
+        api_key = override or os.getenv("GROQ_API_KEY", "").strip()
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        mdl = model or os.getenv("LLM_MODEL", "llama-3.3-70b-versatile")
+    elif chosen == "gemini":
+        api_key = override or os.getenv("GEMINI_API_KEY", "").strip()
+        url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        mdl = model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    elif chosen == "openai":
+        api_key = override or os.getenv("OPENAI_API_KEY", "").strip()
+        url = "https://api.openai.com/v1/chat/completions"
+        mdl = model or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+    else:
+        raise ValueError(f"Unsupported LLM provider: {chosen}")
+
+    if not api_key:
+        yield _fallback_reply(messages[-1]["content"] if messages else "")
+        return
+
+    # Inject retrieved Knowledge Base passages cleanly into the request messages
     user_query = messages[-1]["content"] if messages else ""
     hits = kb.search(user_query, top_k=3)
     req_messages = list(messages)
@@ -173,56 +266,39 @@ async def stream_llm_tokens(
             *req_messages[1:],
         ]
 
-    payload: dict[str, Any] = {
+    payload = {
         "model": mdl,
         "messages": req_messages,
         "stream": True,
-        "temperature": 0.6,
-        "max_tokens": 1024,
+        "temperature": 0.5,
+        "max_tokens": 180,
     }
-    if mdl == "sarvam-105b":
-        # Turn off reasoning tokens so max_tokens goes directly to the spoken answer
-        payload["reasoning_effort"] = None
 
-    client = _get_ai_http_client()
-    async with client.stream(
-        "POST",
-        SARVAM_CHAT_URL,
-        headers={
-            "api-subscription-key": api_key,
-            "Content-Type": "application/json",
-        },
-        json=payload,
-    ) as resp:
-        if resp.status_code >= 400:
-            body = (await resp.aread()).decode("utf-8", errors="replace")
-            raise RuntimeError(f"Sarvam LLM error ({resp.status_code}): {body}")
-        emitted = False
-        async for line in resp.aiter_lines():
-            if not line or not line.startswith("data:"):
-                continue
-            body = line[5:].strip()
-            if body == "[DONE]":
-                break
-            try:
-                chunk = json.loads(body)
-            except json.JSONDecodeError:
-                continue
-            if "error" in chunk and chunk["error"]:
-                raise RuntimeError(f"Sarvam LLM stream error: {chunk['error']}")
-            choices = chunk.get("choices") or []
-            if not choices:
-                continue
-            first = choices[0] or {}
-            delta_obj = first.get("delta") or first.get("message") or {}
-            delta = delta_obj.get("content")
-            if delta:
-                emitted = True
-                yield delta
-        if not emitted:
-            raise RuntimeError(
-                f"Sarvam LLM ({mdl}) returned no spoken content. Try switching to sarvam-105b-conversations or retrying."
-            )
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        async with client.stream(
+            "POST",
+            url,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=payload,
+        ) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                body = line[5:].strip()
+                if body == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(body)
+                except json.JSONDecodeError:
+                    continue
+                delta = (
+                    chunk.get("choices", [{}])[0]
+                    .get("delta", {})
+                    .get("content")
+                )
+                if delta:
+                    yield delta
 
 
 async def stream_llm_to_tts_audio(
@@ -236,19 +312,16 @@ async def stream_llm_to_tts_audio(
     on_full_reply: Callable[[str], Any] | None = None,
     cancel_event: asyncio.Event | None = None,
     api_key_override: str | None = None,
-    tts_language: str | None = None,
 ) -> AsyncIterator[np.ndarray]:
-    """Stream Sarvam LLM tokens -> natural spoken phrases -> Sarvam Bulbul TTS 16 kHz PCM chunks."""
+    """Stream LLM tokens -> split into natural sentences -> stream 16 kHz TTS chunks."""
     session.append("user", user_text)
     messages = session.build_messages()
 
     sentence_q: asyncio.Queue[str | None] = asyncio.Queue()
-    audio_q: asyncio.Queue[np.ndarray | BaseException | None] = asyncio.Queue(maxsize=32)
     full_reply_parts: list[str] = []
 
     async def _produce_sentences() -> None:
         buf = ""
-        flushed_any = False
         try:
             async for token in stream_llm_tokens(
                 messages,
@@ -263,23 +336,18 @@ async def stream_llm_to_tts_audio(
                 if on_text_delta is not None:
                     await on_text_delta(token)
 
-                # Flush the very first clause ASAP to minimize response latency
-                threshold = 28 if not flushed_any else 85
-                if len(buf) >= threshold:
-                    splitter = _FIRST_CLAUSE_SPLIT_RE if not flushed_any else _SENTENCE_SPLIT_RE
-                    parts = splitter.split(buf)
+                # Keep 1-2 sentence replies in one continuous Edge-TTS stream to avoid inter-sentence pauses
+                if len(buf) >= 260:
+                    parts = _SENTENCE_SPLIT_RE.split(buf)
                     if len(parts) > 1:
                         for sent in parts[:-1]:
                             s = sent.strip()
                             if s:
-                                flushed_any = True
                                 await sentence_q.put(s)
                         buf = parts[-1]
             tail = buf.strip()
             if tail and (cancel_event is None or not cancel_event.is_set()):
                 await sentence_q.put(tail)
-        except BaseException as exc:
-            await audio_q.put(exc)
         finally:
             await sentence_q.put(None)
             full_reply = "".join(full_reply_parts).strip()
@@ -288,40 +356,19 @@ async def stream_llm_to_tts_audio(
                 if on_full_reply is not None:
                     await on_full_reply(full_reply)
 
-    async def _tts_worker() -> None:
-        try:
-            while True:
-                if cancel_event is not None and cancel_event.is_set():
-                    break
-                sentence = await sentence_q.get()
-                if sentence is None:
-                    break
-                async for audio_chunk in synthesize_text_stream(
-                    sentence,
-                    provider=tts_provider,
-                    voice=tts_voice,
-                    language=tts_language,
-                    api_key_override=api_key_override,
-                ):
-                    if cancel_event is not None and cancel_event.is_set():
-                        break
-                    await audio_q.put(audio_chunk)
-        except BaseException as exc:
-            await audio_q.put(exc)
-        finally:
-            await audio_q.put(None)
-
     producer = asyncio.create_task(_produce_sentences())
-    tts_task = asyncio.create_task(_tts_worker())
     try:
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 break
-            item = await audio_q.get()
-            if item is None:
+            sentence = await sentence_q.get()
+            if sentence is None:
                 break
-            if isinstance(item, BaseException):
-                raise item
-            yield item
+            async for audio_chunk in synthesize_text_stream(
+                sentence, provider=tts_provider, voice=tts_voice
+            ):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                yield audio_chunk
     finally:
-        await asyncio.gather(producer, tts_task, return_exceptions=True)
+        await producer
