@@ -17,16 +17,14 @@ polygraphy>=0.53.0
 onnx>=1.16.0
 huggingface_hub>=0.26.0
 
-# FastAPI + WebSocket + Streaming TTS/AI backend
+# FastAPI + WebSocket + Sarvam AI STT/LLM/TTS + Knowledge Base PDF parser
 fastapi>=0.115.0
 uvicorn[standard]>=0.32.0
 websockets>=13.0
 python-dotenv>=1.0.1
 httpx>=0.27.2
-edge-tts>=6.1.12
 pydantic>=2.9.0
 python-multipart>=0.0.12
 soundfile>=0.12.1
 soxr>=0.5.0.post1
-faster-whisper>=1.0.3
 pypdf>=5.0.0

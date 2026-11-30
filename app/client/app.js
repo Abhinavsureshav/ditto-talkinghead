@@ -13,7 +13,7 @@
     auto: { startFrames: 28, rebufferFrames: 28, waitTurn: false },
     smooth: { startFrames: 180, rebufferFrames: 90, waitTurn: true },
   };
-  const LS_API_KEY = "ditto_session_api_key";
+  const LS_API_KEY = "ditto_sarvam_api_key";
 
   // DOM helpers
   const $ = (id) => document.getElementById(id);
@@ -72,6 +72,7 @@
     llmSelect: $("llmSelect"),
     apiKeyInput: $("apiKeyInput"),
     voiceSelect: $("voiceSelect"),
+    langSelect: $("langSelect"),
     kbUploadInput: $("kbUploadInput"),
     kbStatusBox: $("kbStatusBox"),
     kbTitleInput: $("kbTitleInput"),
@@ -693,10 +694,11 @@
       max_size: q.max_size,
       sampling_timesteps: q.sampling_timesteps,
       jpeg_quality: q.jpeg_quality,
-      llm_provider: els.llmSelect.value || "fallback",
-      tts_provider: "edge",
-      voice: els.voiceSelect.value || "en-US-JennyNeural",
-      stt_provider: els.sttSelect.value || "local",
+      llm_provider: els.llmSelect.value || "sarvam",
+      tts_provider: "sarvam",
+      voice: els.voiceSelect.value || "shubh",
+      language: (els.langSelect && els.langSelect.value) || "en-IN",
+      stt_provider: els.sttSelect.value || "sarvam",
     };
     if (apiKey) {
       payload.api_key = apiKey;
@@ -762,52 +764,38 @@
     } catch (_) {}
   }
 
-  function detectKeyProvider(apiKey) {
-    const k = (apiKey || "").trim();
-    if (!k) return null;
-    if (k.startsWith("AIza")) return "gemini";
-    if (k.startsWith("gsk_")) return "groq";
-    if (k.startsWith("sk-")) return "openai";
-    return "any";
-  }
-
-  function renderLlmOptions(autoSelectFromKey = false) {
+  function renderLlmOptions() {
     const prov = state.serverProviders;
     if (!prov) return;
-    const key = els.apiKeyInput ? els.apiKeyInput.value.trim() : "";
-    const detected = detectKeyProvider(key);
-    const prevValue = els.llmSelect.value;
+    const hasSessionKey = Boolean(els.apiKeyInput && els.apiKeyInput.value.trim());
 
     els.llmSelect.innerHTML = "";
     for (const p of prov.llm_providers || []) {
-      const byokEnabled =
-        detected === "any"
-          ? ["gemini", "groq", "openai"].includes(p.id)
-          : detected === p.id;
-      const usable = Boolean(p.configured || byokEnabled);
       const opt = document.createElement("option");
       opt.value = p.id;
-      opt.textContent = usable
-        ? byokEnabled && !p.configured
+      opt.textContent = p.configured
+        ? p.label
+        : hasSessionKey
           ? `${p.label} (session key)`
-          : p.label
-        : `${p.label} (no key)`;
-      opt.disabled = !usable;
+          : `${p.label} (enter API key below)`;
+      opt.disabled = false;
       els.llmSelect.appendChild(opt);
     }
+    if (prov.llm_default) els.llmSelect.value = prov.llm_default;
 
-    if (
-      autoSelectFromKey &&
-      detected &&
-      detected !== "any" &&
-      (prevValue === "fallback" || !prevValue)
-    ) {
-      els.llmSelect.value = detected;
-    } else if ([...els.llmSelect.options].some((o) => o.value === prevValue && !o.disabled)) {
-      els.llmSelect.value = prevValue;
-    } else if (prov.llm_default) {
-      els.llmSelect.value = prov.llm_default;
+    els.sttSelect.innerHTML = "";
+    for (const p of prov.stt_providers || []) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.configured
+        ? p.label
+        : hasSessionKey
+          ? `${p.label} (session key)`
+          : `${p.label} (enter API key above)`;
+      opt.disabled = false;
+      els.sttSelect.appendChild(opt);
     }
+    if (prov.stt_default) els.sttSelect.value = prov.stt_default;
   }
 
   async function refreshKbStatus() {
@@ -872,18 +860,8 @@
 
     const prov = await provRes.json();
     state.serverProviders = prov;
-    renderLlmOptions(true);
+    renderLlmOptions();
     refreshKbStatus();
-
-    els.sttSelect.innerHTML = "";
-    for (const p of prov.stt_providers || []) {
-      const opt = document.createElement("option");
-      opt.value = p.id;
-      opt.textContent = p.configured ? p.label : `${p.label} (no key)`;
-      opt.disabled = !p.configured;
-      els.sttSelect.appendChild(opt);
-    }
-    if (prov.stt_default) els.sttSelect.value = prov.stt_default;
 
     els.voiceSelect.innerHTML = "";
     for (const v of prov.voices || []) {
@@ -893,6 +871,22 @@
       els.voiceSelect.appendChild(opt);
     }
     if (prov.default_voice) els.voiceSelect.value = prov.default_voice;
+
+    if (els.langSelect && prov.languages) {
+      const prevLang = els.langSelect.value;
+      els.langSelect.innerHTML = "";
+      for (const l of prov.languages) {
+        const opt = document.createElement("option");
+        opt.value = l.id;
+        opt.textContent = l.label;
+        els.langSelect.appendChild(opt);
+      }
+      if ([...els.langSelect.options].some((o) => o.value === prevLang)) {
+        els.langSelect.value = prevLang;
+      } else if (prov.default_language) {
+        els.langSelect.value = prov.default_language;
+      }
+    }
   }
 
   function updateGpuTelemetry(msg) {
@@ -1103,9 +1097,8 @@
   }
 
   // -------------------------
-  // Microphone / STT Capture
+  // Microphone / Sarvam STT Capture
   // -------------------------
-  let speechRec = null;
   let micStream = null;
   let micCtx = null;
   let micNode = null;
@@ -1141,94 +1134,7 @@
       interruptTurn();
     }
 
-    const sttMode = els.sttSelect.value || "local";
-    if (sttMode === "browser") {
-      const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!Rec) {
-        if ([...els.sttSelect.options].some((o) => o.value === "local" && !o.disabled)) {
-          els.sttSelect.value = "local";
-          showToast("Browser SpeechRecognition unavailable — switched to Server Whisper mic.", "info", 3500);
-          return startVoiceInput();
-        }
-        showToast("Browser SpeechRecognition unavailable here.", "error", 5000);
-        state.conversationMode = false;
-        syncConvButton();
-        return;
-      }
-
-      const rec = new Rec();
-      speechRec = rec;
-      rec.lang = "en-US";
-      rec.interimResults = true;
-      rec.continuous = false;
-
-      let finalTranscript = "";
-      let fallbackNeeded = false;
-      state.micActive = true;
-      syncMicUi("Listening…");
-      setAvatarState("listening");
-
-      rec.onresult = (event) => {
-        let interim = "";
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const chunk = event.results[i][0].transcript;
-          if (event.results[i].isFinal) finalTranscript += chunk + " ";
-          else interim += chunk;
-        }
-        const preview = (finalTranscript + interim).trim();
-        els.liveSpeechText.textContent = preview || "Listening…";
-      };
-
-      rec.onerror = (event) => {
-        if (event.error === "network" || event.error === "service-not-allowed") {
-          if ([...els.sttSelect.options].some((o) => o.value === "local" && !o.disabled)) {
-            fallbackNeeded = true;
-            els.sttSelect.value = "local";
-            showToast("Browser STT hit network error — switched to Server Whisper mic!", "info", 4000);
-            return;
-          }
-        }
-        if (event.error !== "aborted" && event.error !== "no-speech") {
-          showToast(`Speech error: ${event.error}`, "error");
-        }
-      };
-
-      rec.onend = () => {
-        const text = finalTranscript.trim();
-        speechRec = null;
-        state.micActive = false;
-        syncMicUi();
-        if (fallbackNeeded && state.connected) {
-          startVoiceInput().catch((err) => showToast(err.message, "error"));
-          return;
-        }
-        if (text && state.connected) {
-          sendChatTurn(text);
-        } else if (state.avatarState === "listening") {
-          setAvatarState("idle");
-          if (state.conversationMode && state.connected) {
-            setTimeout(() => {
-              if (state.conversationMode && !state.micActive && state.avatarState === "idle") {
-                startVoiceInput().catch(() => {});
-              }
-            }, 350);
-          }
-        }
-      };
-
-      try {
-        rec.start();
-      } catch (err) {
-        speechRec = null;
-        state.micActive = false;
-        syncMicUi();
-        setAvatarState("idle");
-        showToast(`Mic error: ${err.message}`, "error");
-      }
-      return;
-    }
-
-    // Server STT mode (PCM16 streaming over WebSocket with silence auto-send VAD)
+    // Sarvam AI Saaras STT mode (PCM16 streaming over WebSocket with silence auto-send VAD)
     try {
       micStream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -1316,15 +1222,6 @@
     if (!state.micActive) return;
     state.micActive = false;
     syncMicUi();
-
-    if (speechRec) {
-      try {
-        if (abortOnly) speechRec.abort();
-        else speechRec.stop();
-      } catch (_) {}
-      speechRec = null;
-      return;
-    }
 
     if (micCleanup) {
       micCleanup();
@@ -1506,7 +1403,7 @@
         if (val) localStorage.setItem(LS_API_KEY, val);
         else localStorage.removeItem(LS_API_KEY);
       } catch (_) {}
-      renderLlmOptions(true);
+      renderLlmOptions();
     });
   }
 

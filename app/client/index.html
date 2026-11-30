@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Ditto Live — Real-Time Cloud AI Avatar</title>
-  <link rel="stylesheet" href="styles.css?v=6" />
+  <link rel="stylesheet" href="styles.css?v=7" />
 </head>
 <body>
   <div class="app-shell">
@@ -250,41 +250,49 @@
         <!-- Tab 3: AI & Voice Providers -->
         <div id="tab-settings" class="tab-panel">
           <div class="control-block">
+            <h3>Sarvam AI API Key</h3>
+            <div class="api-key-box">
+              <input
+                id="apiKeyInput"
+                type="password"
+                autocomplete="off"
+                placeholder="Paste your Sarvam API subscription key..."
+              />
+            </div>
+            <p class="hint">
+              Powers all three stages: Saaras v4 (STT), Sarvam 105B (LLM + KB), and Bulbul v3 (TTS). Saved only in your browser (or set SARVAM_API_KEY on server).
+            </p>
+          </div>
+
+          <div class="control-block">
             <h3>Speech-to-Text (Mic Input)</h3>
             <select id="sttSelect" aria-label="Speech to Text provider">
-              <option value="local" selected>Server Whisper (Free Offline)</option>
-              <option value="browser">Browser Web Speech (Free)</option>
+              <option value="sarvam" selected>Sarvam AI Saaras v4 (STT)</option>
             </select>
             <p id="sttHint" class="hint">
-              Server Whisper runs on the cloud server at ₹0 with no API keys and works in any browser.
+              Auto-detects English and 22 Indian languages via Sarvam AI Saaras v4.
             </p>
           </div>
 
           <div class="control-block">
             <h3>Conversational LLM</h3>
             <select id="llmSelect" aria-label="LLM provider">
-              <option value="fallback">Built-in Knowledge Fallback (Free)</option>
+              <option value="sarvam" selected>Sarvam AI (sarvam-105b)</option>
             </select>
-            <div class="api-key-box">
-              <label for="apiKeyInput" class="field-label">Optional API Key (Gemini / Groq / OpenAI)</label>
-              <input
-                id="apiKeyInput"
-                type="password"
-                autocomplete="off"
-                placeholder="AIza... (Gemini), gsk_... (Groq), or sk-..."
-              />
-            </div>
             <p class="hint">
-              Leave blank to answer directly from the built-in Knowledge Base at ₹0, or paste a browser-only Gemini/Groq key for generative chat.
+              Answers conversationally grounded in your loaded Knowledge Base.
             </p>
           </div>
 
           <div class="control-block">
-            <h3>TTS Voice</h3>
+            <h3>Sarvam Bulbul v3 Voice &amp; Language</h3>
             <select id="voiceSelect" aria-label="TTS voice">
-              <option value="en-US-JennyNeural">Jenny (US English, Female)</option>
+              <option value="shubh">Shubh (Default · Male)</option>
             </select>
-            <p class="hint">Edge-TTS provides neural voices at zero cost.</p>
+            <select id="langSelect" aria-label="TTS language">
+              <option value="en-IN" selected>English (India)</option>
+            </select>
+            <p class="hint">Low-latency Indian &amp; English neural streaming TTS (bulbul:v3).</p>
           </div>
 
           <div class="control-block">
@@ -301,6 +309,6 @@
     </main>
   </div>
 
-  <script src="app.js?v=6"></script>
+  <script src="app.js?v=7"></script>
 </body>
 </html>

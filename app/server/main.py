@@ -185,6 +185,7 @@ async def ws_avatar(websocket: WebSocket) -> None:
     mic_pcm_buffer: bytearray | None = None
     live_sr = 16000
     mic_sr = 16000
+    session_api_key: str | None = None
     send_lock = asyncio.Lock()
 
     async def send_json_safe(payload: dict[str, Any]) -> None:
@@ -226,6 +227,7 @@ async def ws_avatar(websocket: WebSocket) -> None:
         tts_provider: str | None,
         tts_voice: str | None,
         api_key_override: str | None = None,
+        tts_language: str | None = None,
     ) -> None:
         try:
             await send_json_safe({"type": "transcript", "role": "user", "text": user_text})
@@ -248,6 +250,7 @@ async def ws_avatar(websocket: WebSocket) -> None:
                 on_full_reply=_on_reply,
                 cancel_event=cancel_event,
                 api_key_override=api_key_override,
+                tts_language=tts_language,
             )
             summary = await manager.stream_audio_chunks(
                 audio_stream, cfg, cancel_event, send_binary_safe, send_json_safe
@@ -293,6 +296,8 @@ async def ws_avatar(websocket: WebSocket) -> None:
                 cfg.max_size = int(data.get("max_size", cfg.max_size))
                 cfg.sampling_timesteps = int(data.get("sampling_timesteps", cfg.sampling_timesteps))
                 cfg.jpeg_quality = int(data.get("jpeg_quality", cfg.jpeg_quality))
+                if data.get("api_key"):
+                    session_api_key = str(data.get("api_key")).strip()
                 await send_json_safe({"type": "status", "state": "idle", "avatar": cfg.avatar_name, **manager.gpu_telemetry()})
                 await send_idle()
 
@@ -371,6 +376,10 @@ async def ws_avatar(websocket: WebSocket) -> None:
                     continue
                 tts_provider = data.get("tts_provider")
                 tts_voice = data.get("voice")
+                tts_lang = data.get("language")
+                if data.get("api_key"):
+                    session_api_key = str(data.get("api_key")).strip()
+                turn_key = (data.get("api_key") or session_api_key or "").strip() or None
                 if "avatar" in data:
                     cfg.avatar_name = data["avatar"]
                 if "max_size" in data:
@@ -378,12 +387,20 @@ async def ws_avatar(websocket: WebSocket) -> None:
                 if "sampling_timesteps" in data:
                     cfg.sampling_timesteps = int(data["sampling_timesteps"])
 
-                async def _run_tts_turn(t: str, tp: str | None, tv: str | None) -> None:
+                async def _run_tts_turn(
+                    t: str, tp: str | None, tv: str | None, tl: str | None, key: str | None
+                ) -> None:
                     try:
                         await send_json_safe({"type": "status", "state": "speaking"})
                         await send_json_safe({"type": "transcript", "role": "assistant", "text": t})
                         summary = await manager.stream_audio_chunks(
-                            synthesize_text_stream(t, provider=tp, voice=tv),
+                            synthesize_text_stream(
+                                t,
+                                provider=tp,
+                                voice=tv,
+                                language=tl,
+                                api_key_override=key,
+                            ),
                             cfg,
                             cancel_event,
                             send_binary_safe,
@@ -396,13 +413,18 @@ async def ws_avatar(websocket: WebSocket) -> None:
                         await send_json_safe({"type": "error", "message": str(exc)})
                         await send_json_safe({"type": "status", "state": "idle"})
 
-                active_task = asyncio.create_task(_run_tts_turn(text, tts_provider, tts_voice))
+                active_task = asyncio.create_task(
+                    _run_tts_turn(text, tts_provider, tts_voice, tts_lang, turn_key)
+                )
 
             elif msg_type == "chat_text":
                 await cancel_active_turn()
                 user_text = (data.get("text") or "").strip()
                 if not user_text:
                     continue
+                if data.get("api_key"):
+                    session_api_key = str(data.get("api_key")).strip()
+                turn_key = (data.get("api_key") or session_api_key or "").strip() or None
                 if "avatar" in data:
                     cfg.avatar_name = data["avatar"]
                 if "max_size" in data:
@@ -418,7 +440,8 @@ async def ws_avatar(websocket: WebSocket) -> None:
                         data.get("llm_model"),
                         data.get("tts_provider"),
                         data.get("voice"),
-                        api_key_override=data.get("api_key"),
+                        api_key_override=turn_key,
+                        tts_language=data.get("language"),
                     )
 
                 active_task = asyncio.create_task(_chat())
@@ -432,6 +455,9 @@ async def ws_avatar(websocket: WebSocket) -> None:
             elif msg_type == "mic_end":
                 raw_pcm = bytes(mic_pcm_buffer or b"")
                 mic_pcm_buffer = None
+                if data.get("api_key"):
+                    session_api_key = str(data.get("api_key")).strip()
+                turn_key = (data.get("api_key") or session_api_key or "").strip() or None
                 if "avatar" in data:
                     cfg.avatar_name = data["avatar"]
 
@@ -439,7 +465,11 @@ async def ws_avatar(websocket: WebSocket) -> None:
                     try:
                         await send_json_safe({"type": "status", "state": "thinking"})
                         transcript = await transcribe_audio(
-                            raw_pcm, sample_rate=mic_sr, provider=data.get("stt_provider")
+                            raw_pcm,
+                            sample_rate=mic_sr,
+                            provider=data.get("stt_provider"),
+                            language_code=data.get("stt_language"),
+                            api_key_override=turn_key,
                         )
                         if not transcript:
                             await send_json_safe({"type": "error", "message": "No speech detected in microphone audio."})
@@ -451,7 +481,8 @@ async def ws_avatar(websocket: WebSocket) -> None:
                             data.get("llm_model"),
                             data.get("tts_provider"),
                             data.get("voice"),
-                            api_key_override=data.get("api_key"),
+                            api_key_override=turn_key,
+                            tts_language=data.get("language"),
                         )
                     except Exception as exc:
                         await send_json_safe({"type": "error", "message": str(exc)})

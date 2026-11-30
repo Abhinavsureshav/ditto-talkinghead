@@ -1,4 +1,4 @@
-"""Streaming Text-to-Speech adapters emitting 16 kHz mono float32 chunks for Ditto."""
+"""Streaming Sarvam AI Bulbul Text-to-Speech adapter emitting 16 kHz mono float32 chunks for Ditto."""
 
 from __future__ import annotations
 
@@ -7,23 +7,59 @@ import os
 import re
 from typing import AsyncIterator
 
-import edge_tts
 import httpx
 import numpy as np
 
-from app.server.audio_buffer import TARGET_SR, pcm16_bytes_to_float32, resample_to_16k
+from app.server.audio_buffer import TARGET_SR
 
 
-BUILTIN_EDGE_VOICES = [
-    {"id": "en-US-JennyNeural", "label": "Jenny (US English, Female)", "provider": "edge"},
-    {"id": "en-US-AriaNeural", "label": "Aria (US English, Female)", "provider": "edge"},
-    {"id": "en-US-GuyNeural", "label": "Guy (US English, Male)", "provider": "edge"},
-    {"id": "en-IN-NeerjaNeural", "label": "Neerja (Indian English, Female)", "provider": "edge"},
-    {"id": "en-IN-PrabhatNeural", "label": "Prabhat (Indian English, Male)", "provider": "edge"},
-    {"id": "en-GB-SoniaNeural", "label": "Sonia (UK English, Female)", "provider": "edge"},
+SARVAM_TTS_STREAM_URL = "https://api.sarvam.ai/text-to-speech/stream"
+
+BUILTIN_SARVAM_VOICES = [
+    {"id": "shubh", "label": "Shubh (Default · Male)", "provider": "sarvam"},
+    {"id": "priya", "label": "Priya (Female)", "provider": "sarvam"},
+    {"id": "aditya", "label": "Aditya (Male)", "provider": "sarvam"},
+    {"id": "ritu", "label": "Ritu (Female)", "provider": "sarvam"},
+    {"id": "neha", "label": "Neha (Female)", "provider": "sarvam"},
+    {"id": "rahul", "label": "Rahul (Male)", "provider": "sarvam"},
+    {"id": "pooja", "label": "Pooja (Female)", "provider": "sarvam"},
+    {"id": "rohan", "label": "Rohan (Male)", "provider": "sarvam"},
+    {"id": "simran", "label": "Simran (Female)", "provider": "sarvam"},
+    {"id": "kavya", "label": "Kavya (Female)", "provider": "sarvam"},
+    {"id": "amelia", "label": "Amelia (Female)", "provider": "sarvam"},
+    {"id": "sophia", "label": "Sophia (Female)", "provider": "sarvam"},
+    {"id": "anand", "label": "Anand (Male)", "provider": "sarvam"},
+    {"id": "kavitha", "label": "Kavitha (Female)", "provider": "sarvam"},
+    {"id": "gokul", "label": "Gokul (Male)", "provider": "sarvam"},
+]
+
+SUPPORTED_SARVAM_LANGUAGES = [
+    {"id": "en-IN", "label": "English (India)"},
+    {"id": "hi-IN", "label": "Hindi"},
+    {"id": "ml-IN", "label": "Malayalam"},
+    {"id": "ta-IN", "label": "Tamil"},
+    {"id": "te-IN", "label": "Telugu"},
+    {"id": "kn-IN", "label": "Kannada"},
+    {"id": "bn-IN", "label": "Bengali"},
+    {"id": "mr-IN", "label": "Marathi"},
+    {"id": "gu-IN", "label": "Gujarati"},
+    {"id": "pa-IN", "label": "Punjabi"},
+    {"id": "od-IN", "label": "Odia"},
 ]
 
 _MARKDOWN_CLEAN_RE = re.compile(r"[`*_#>~]+")
+
+_SCRIPT_LANG_RANGES: list[tuple[int, int, str]] = [
+    (0x0D00, 0x0D7F, "ml-IN"),
+    (0x0900, 0x097F, "hi-IN"),
+    (0x0B80, 0x0BFF, "ta-IN"),
+    (0x0C00, 0x0C7F, "te-IN"),
+    (0x0C80, 0x0CFF, "kn-IN"),
+    (0x0980, 0x09FF, "bn-IN"),
+    (0x0A80, 0x0AFF, "gu-IN"),
+    (0x0A00, 0x0A7F, "pa-IN"),
+    (0x0B00, 0x0B7F, "od-IN"),
+]
 
 
 def clean_text_for_tts(text: str) -> str:
@@ -32,17 +68,29 @@ def clean_text_for_tts(text: str) -> str:
     return " ".join(cleaned.split()).strip()
 
 
+def resolve_sarvam_tts_language(text: str, requested_language: str | None = None) -> str:
+    """Detect Indic script if present; otherwise use requested language or server default."""
+    for ch in text:
+        cp = ord(ch)
+        for lo, hi, lang in _SCRIPT_LANG_RANGES:
+            if lo <= cp <= hi:
+                return lang
+    if requested_language and requested_language.strip():
+        return requested_language.strip()
+    return os.getenv("SARVAM_TTS_LANGUAGE", "en-IN").strip() or "en-IN"
+
+
 def list_tts_voices() -> dict[str, object]:
-    providers = [{"id": "edge", "label": "Edge-TTS (Free)", "configured": True}]
-    if os.getenv("OPENAI_API_KEY"):
-        providers.append({"id": "openai", "label": "OpenAI TTS", "configured": True})
-    if os.getenv("ELEVENLABS_API_KEY"):
-        providers.append({"id": "elevenlabs", "label": "ElevenLabs", "configured": True})
+    configured = bool(os.getenv("SARVAM_API_KEY", "").strip())
     return {
-        "default_provider": os.getenv("TTS_PROVIDER", "edge"),
-        "default_voice": os.getenv("EDGE_TTS_VOICE", "en-US-JennyNeural"),
-        "providers": providers,
-        "voices": BUILTIN_EDGE_VOICES,
+        "default_provider": "sarvam",
+        "default_voice": os.getenv("SARVAM_TTS_SPEAKER", "shubh"),
+        "default_language": os.getenv("SARVAM_TTS_LANGUAGE", "en-IN"),
+        "providers": [
+            {"id": "sarvam", "label": "Sarvam AI Bulbul v3", "configured": configured}
+        ],
+        "voices": BUILTIN_SARVAM_VOICES,
+        "languages": SUPPORTED_SARVAM_LANGUAGES,
     }
 
 
@@ -103,7 +151,6 @@ async def _decode_audio_stream_ffmpeg(
                     del buf[:bytes_per_chunk]
                     arr = np.frombuffer(raw, dtype="<f4").copy()
                     await out_q.put(arr)
-            # Flush trailing aligned samples
             rem_len = (len(buf) // 4) * 4
             if rem_len > 0:
                 arr = np.frombuffer(bytes(buf[:rem_len]), dtype="<f4").copy()
@@ -133,92 +180,69 @@ async def _decode_audio_stream_ffmpeg(
                 proc.kill()
 
 
-async def _edge_mp3_stream(text: str, voice: str) -> AsyncIterator[bytes]:
-    communicate = edge_tts.Communicate(text=text, voice=voice)
-    async for msg in communicate.stream():
-        if msg.get("type") == "audio":
-            data = msg.get("data")
-            if data:
-                yield data
-
-
-async def _openai_tts_stream(text: str, voice: str) -> AsyncIterator[np.ndarray]:
-    api_key = os.getenv("OPENAI_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("OPENAI_API_KEY is not set.")
-    model = os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts")
-    selected_voice = voice if voice in {"alloy", "ash", "ballad", "coral", "echo", "fable", "onyx", "nova", "sage", "shimmer"} else "alloy"
-
-    async with httpx.AsyncClient(timeout=60.0) as client:
-        async with client.stream(
-            "POST",
-            "https://api.openai.com/v1/audio/speech",
-            headers={"Authorization": f"Bearer {api_key}"},
-            json={"model": model, "input": text, "voice": selected_voice, "response_format": "pcm"},
-        ) as resp:
-            resp.raise_for_status()
-            buf = bytearray()
-            async for chunk in resp.aiter_bytes(4800):
-                buf.extend(chunk)
-                usable = (len(buf) // 2) * 2
-                if usable >= 9600:  # 200 ms @ 24 kHz PCM16
-                    pcm24 = pcm16_bytes_to_float32(bytes(buf[:usable]))
-                    del buf[:usable]
-                    yield resample_to_16k(pcm24, 24000)
-            usable = (len(buf) // 2) * 2
-            if usable > 0:
-                yield resample_to_16k(pcm16_bytes_to_float32(bytes(buf[:usable])), 24000)
-
-
-async def _elevenlabs_tts_stream(text: str, voice: str) -> AsyncIterator[np.ndarray]:
-    api_key = os.getenv("ELEVENLABS_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("ELEVENLABS_API_KEY is not set.")
-    voice_id = os.getenv("ELEVENLABS_VOICE_ID", voice or "21m00Tcm4TlvDq8ikWAM")
-    url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream?output_format=pcm_16000"
+async def _sarvam_mp3_stream(
+    text: str,
+    speaker: str,
+    language_code: str,
+    api_key: str,
+) -> AsyncIterator[bytes]:
+    tts_model = os.getenv("SARVAM_TTS_MODEL", "bulbul:v3").strip() or "bulbul:v3"
+    valid_speakers = {v["id"] for v in BUILTIN_SARVAM_VOICES}
+    chosen_speaker = speaker if speaker in valid_speakers else os.getenv("SARVAM_TTS_SPEAKER", "shubh")
+    payload = {
+        "text": text[:3400],
+        "target_language_code": language_code,
+        "model": tts_model,
+        "speaker": chosen_speaker,
+        "output_audio_codec": "mp3",
+        "speech_sample_rate": TARGET_SR,
+    }
 
     async with httpx.AsyncClient(timeout=60.0) as client:
         async with client.stream(
             "POST",
-            url,
-            headers={"xi-api-key": api_key, "Content-Type": "application/json"},
-            json={"text": text, "model_id": os.getenv("ELEVENLABS_MODEL_ID", "eleven_flash_v2_5")},
+            SARVAM_TTS_STREAM_URL,
+            headers={
+                "api-subscription-key": api_key,
+                "Content-Type": "application/json",
+            },
+            json=payload,
         ) as resp:
-            resp.raise_for_status()
-            buf = bytearray()
+            if resp.status_code >= 400:
+                body = (await resp.aread()).decode("utf-8", errors="replace")
+                raise RuntimeError(f"Sarvam TTS error ({resp.status_code}): {body}")
             async for chunk in resp.aiter_bytes(4096):
-                buf.extend(chunk)
-                usable = (len(buf) // 2) * 2
-                if usable >= 6400:  # 200 ms @ 16 kHz PCM16
-                    arr = pcm16_bytes_to_float32(bytes(buf[:usable]))
-                    del buf[:usable]
-                    yield arr
-            usable = (len(buf) // 2) * 2
-            if usable > 0:
-                yield pcm16_bytes_to_float32(bytes(buf[:usable]))
+                if chunk:
+                    yield chunk
 
 
 async def synthesize_text_stream(
     text: str,
     provider: str | None = None,
     voice: str | None = None,
+    language: str | None = None,
+    api_key_override: str | None = None,
 ) -> AsyncIterator[np.ndarray]:
-    """Stream 16 kHz float32 audio chunks for `text` using the selected TTS provider."""
+    """Stream 16 kHz float32 audio chunks for `text` using Sarvam AI Bulbul TTS."""
     clean = clean_text_for_tts(text)
     if not clean:
         return
 
-    chosen = (provider or os.getenv("TTS_PROVIDER", "edge")).lower()
-    chosen_voice = voice or os.getenv("EDGE_TTS_VOICE", "en-US-JennyNeural")
+    chosen = (provider or os.getenv("TTS_PROVIDER", "sarvam")).lower()
+    if chosen != "sarvam":
+        raise ValueError(f"Unsupported TTS provider '{chosen}'; only 'sarvam' is configured.")
 
-    if chosen == "edge":
-        async for arr in _decode_audio_stream_ffmpeg(_edge_mp3_stream(clean, chosen_voice), "mp3"):
-            yield arr
-    elif chosen == "openai":
-        async for arr in _openai_tts_stream(clean, chosen_voice):
-            yield arr
-    elif chosen == "elevenlabs":
-        async for arr in _elevenlabs_tts_stream(clean, chosen_voice):
-            yield arr
-    else:
-        raise ValueError(f"Unsupported TTS provider: {chosen}")
+    api_key = (api_key_override or "").strip() or os.getenv("SARVAM_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError(
+            "SARVAM_API_KEY is missing. Enter your Sarvam API key in AI & Voice settings or configure SARVAM_API_KEY on the server."
+        )
+
+    speaker = (voice or os.getenv("SARVAM_TTS_SPEAKER", "shubh")).strip().lower()
+    target_lang = resolve_sarvam_tts_language(clean, language)
+
+    async for arr in _decode_audio_stream_ffmpeg(
+        _sarvam_mp3_stream(clean, speaker, target_lang, api_key),
+        input_format="mp3",
+    ):
+        yield arr
