@@ -68,9 +68,9 @@ def float32_to_pcm16_bytes(audio_f32: np.ndarray) -> bytes:
 class StreamConfig:
     avatar_name: str = "custom_character.jpg"
     max_size: int = 512
-    sampling_timesteps: int = 6
+    sampling_timesteps: int = 4
     overlap_v2: int = 70
-    jpeg_quality: int = 72
+    jpeg_quality: int = 70
 
 
 class DittoSessionManager:

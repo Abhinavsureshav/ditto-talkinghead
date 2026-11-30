@@ -9,8 +9,8 @@
   const AUDIO_SR = 16000;
 
   const SYNC_PRESETS = {
-    low: { startFrames: 10, rebufferFrames: 10, waitTurn: false },
-    auto: { startFrames: 24, rebufferFrames: 20, waitTurn: false },
+    low: { startFrames: 8, rebufferFrames: 8, waitTurn: false },
+    auto: { startFrames: 14, rebufferFrames: 12, waitTurn: false },
     smooth: { startFrames: 180, rebufferFrames: 90, waitTurn: true },
   };
   const LS_API_KEY = "ditto_session_api_key";
@@ -227,7 +227,11 @@
         }
         const len = this.ring.length;
         const avail = Math.max(0, this.writeIdx - this.readPos);
-        const rateScale = (!this.turnEnded && avail < 1600) ? 0.95 : 1.0;
+        let rateScale = 1.0;
+        if (!this.turnEnded) {
+          if (avail < 4000) rateScale = 0.88;
+          else if (avail < 8000) rateScale = 0.94;
+        }
         const step = (this.inRate / sampleRate) * rateScale;
         for (let i = 0; i < out.length; i++) {
           const idx0 = Math.floor(this.readPos);
@@ -692,11 +696,11 @@
   }
 
   function getSelectedQuality() {
-    const [maxStr, stepsStr] = (els.qualityPreset.value || "512:6").split(":");
+    const [maxStr, stepsStr] = (els.qualityPreset.value || "512:4").split(":");
     return {
       max_size: Number(maxStr) || 512,
-      sampling_timesteps: Number(stepsStr) || 6,
-      jpeg_quality: Number(els.jpegQualityRange.value) || 72,
+      sampling_timesteps: Number(stepsStr) || 4,
+      jpeg_quality: Number(els.jpegQualityRange.value) || 70,
     };
   }
 

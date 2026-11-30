@@ -134,7 +134,8 @@ async def _decode_audio_stream_ffmpeg(
 
 
 async def _edge_mp3_stream(text: str, voice: str) -> AsyncIterator[bytes]:
-    communicate = edge_tts.Communicate(text=text, voice=voice)
+    rate = os.getenv("EDGE_TTS_RATE", "+10%")
+    communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate)
     async for msg in communicate.stream():
         if msg.get("type") == "audio":
             data = msg.get("data")
