@@ -9,8 +9,8 @@
   const AUDIO_SR = 16000;
 
   const SYNC_PRESETS = {
-    low: { startFrames: 12, rebufferFrames: 16, waitTurn: false },
-    auto: { startFrames: 28, rebufferFrames: 28, waitTurn: false },
+    low: { startFrames: 8, rebufferFrames: 8, waitTurn: false },
+    auto: { startFrames: 16, rebufferFrames: 12, waitTurn: false },
     smooth: { startFrames: 180, rebufferFrames: 90, waitTurn: true },
   };
   const LS_API_KEY = "ditto_session_api_key";
@@ -192,6 +192,7 @@
         this.writeIdx = 0;
         this.readPos = 0.0;
         this.playing = false;
+        this.turnEnded = false;
         this.fadeGain = 0.0;
         this.gen = 0;
         this._ticks = 0;
@@ -206,11 +207,14 @@
             }
           } else if (msg.type === "play") {
             this.playing = true;
+          } else if (msg.type === "turn_ended") {
+            this.turnEnded = Boolean(msg.ended);
           } else if (msg.type === "reset") {
             this.gen = msg.gen || 0;
             this.writeIdx = 0;
             this.readPos = 0.0;
             this.playing = false;
+            this.turnEnded = false;
             this.fadeGain = 0.0;
           }
         };
@@ -222,7 +226,9 @@
           return true;
         }
         const len = this.ring.length;
-        const step = this.inRate / sampleRate;
+        const avail = Math.max(0, this.writeIdx - this.readPos);
+        const rateScale = (!this.turnEnded && avail < 2560) ? 0.93 : 1.0;
+        const step = (this.inRate / sampleRate) * rateScale;
         for (let i = 0; i < out.length; i++) {
           const idx0 = Math.floor(this.readPos);
           if (idx0 + 1 >= this.writeIdx) {
@@ -280,6 +286,7 @@
       this._drawGeneration = 0;
       this._audioGen = 0;
       this._lastIdleFrameIdx = -1;
+      this.autoBonusFrames = 0;
       this._startRaf();
     }
 
@@ -321,6 +328,9 @@
                 this.workletAvailSamples = 0;
                 this.reportedReadPos = m.readPos;
                 this.reportedAtMs = performance.now();
+                if (!this.turnEnded && (!els.syncModeSelect.value || els.syncModeSelect.value === "auto")) {
+                  this.autoBonusFrames = Math.min(20, (this.autoBonusFrames || 0) + 6);
+                }
                 this._drain();
                 this._maybeNotifyIdle();
               }
@@ -404,6 +414,9 @@
 
     markTurnEnded() {
       this.turnEnded = true;
+      if (this.workletNode) {
+        this.workletNode.port.postMessage({ type: "turn_ended", ended: true });
+      }
       this._drain();
       this._maybeNotifyIdle();
     }
@@ -413,15 +426,17 @@
       if (!this.useFallback && !this.workletReady) return;
 
       const preset = this._getPreset();
+      const isAuto = !els.syncModeSelect.value || els.syncModeSelect.value === "auto";
+      const bonus = isAuto ? (this.autoBonusFrames || 0) : 0;
       if (!this.turnEnded) {
         if (preset.waitTurn) {
           return;
         }
-        if (!this.hasStartedBurst && this.incoming.length < preset.startFrames) {
+        if (!this.hasStartedBurst && this.incoming.length < preset.startFrames + bonus) {
           return;
         }
         const totalAvailFrames = this.incoming.length + Math.floor(this.workletAvailSamples / 640);
-        if (this.hasStartedBurst && !this.workletPlaying && !this.useFallback && totalAvailFrames < preset.rebufferFrames) {
+        if (this.hasStartedBurst && !this.workletPlaying && !this.useFallback && totalAvailFrames < preset.rebufferFrames + Math.floor(bonus / 2)) {
           return;
         }
       }
@@ -677,11 +692,11 @@
   }
 
   function getSelectedQuality() {
-    const [maxStr, stepsStr] = (els.qualityPreset.value || "720:6").split(":");
+    const [maxStr, stepsStr] = (els.qualityPreset.value || "512:4").split(":");
     return {
-      max_size: Number(maxStr) || 720,
-      sampling_timesteps: Number(stepsStr) || 6,
-      jpeg_quality: Number(els.jpegQualityRange.value) || 78,
+      max_size: Number(maxStr) || 512,
+      sampling_timesteps: Number(stepsStr) || 4,
+      jpeg_quality: Number(els.jpegQualityRange.value) || 72,
     };
   }
 

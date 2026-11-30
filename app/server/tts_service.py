@@ -49,7 +49,7 @@ def list_tts_voices() -> dict[str, object]:
 async def _decode_audio_stream_ffmpeg(
     byte_iter: AsyncIterator[bytes],
     input_format: str = "mp3",
-    chunk_samples: int = 3200,
+    chunk_samples: int = 1600,
 ) -> AsyncIterator[np.ndarray]:
     """Decode streamed compressed audio bytes (e.g. MP3) to 16 kHz float32 via ffmpeg."""
     proc = await asyncio.create_subprocess_exec(
