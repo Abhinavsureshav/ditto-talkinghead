@@ -1,0 +1,164 @@
+"""TensorRT runtime optimizations: zero-realloc static buffers, non-blocking CUDA streams,
+pinned host DMA, and multi-GPU device binding for Ditto without modifying core/.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import threading
+from typing import Any
+
+import numpy as np
+import tensorrt as trt
+from cuda import cudart
+
+from core.utils.tensorrt_utils import checkCudaErrors
+
+
+_THREAD_LOCAL = threading.local()
+
+
+def ensure_cuda_device(device_id: int) -> None:
+    """Bind the calling OS thread to `device_id` only when its CUDA device changed."""
+    cur = getattr(_THREAD_LOCAL, "cuda_device", None)
+    if cur != device_id:
+        checkCudaErrors(cudart.cudaSetDevice(int(device_id)))
+        _THREAD_LOCAL.cuda_device = int(device_id)
+
+
+def reset_thread_device_cache() -> None:
+    _THREAD_LOCAL.cuda_device = None
+
+
+class CudaDeviceGuard:
+    """Temporarily switch active CUDA device during engine creation."""
+
+    def __init__(self, device_id: int) -> None:
+        self.target = int(device_id)
+        self.prev = 0
+
+    def __enter__(self) -> "CudaDeviceGuard":
+        self.prev = int(checkCudaErrors(cudart.cudaGetDevice()))
+        if self.prev != self.target:
+            checkCudaErrors(cudart.cudaSetDevice(self.target))
+            _THREAD_LOCAL.cuda_device = self.target
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self.prev != self.target:
+            checkCudaErrors(cudart.cudaSetDevice(self.prev))
+            _THREAD_LOCAL.cuda_device = self.prev
+
+
+class FastTRTProxy:
+    """Drop-in wrapper around Ditto's TRTWrapper adding:
+    1. Thread-safe `cudaSetDevice(device_id)` for worker threads & dual-GPU pipelines.
+    2. Dedicated `cudaStreamNonBlocking` stream (eliminating stream-0 global barriers).
+    3. Static-shape GPU buffer reuse (eliminating per-frame cudaFree/cudaMalloc).
+    4. Pinned host buffers for faster async H2D/D2H PCIe transfers.
+    """
+
+    def __init__(self, inner_trt: Any, device_id: int = 0) -> None:
+        self._trt = inner_trt
+        self.device_id = int(device_id)
+        self._cached_sig: tuple[tuple[str, tuple[int, ...], Any], ...] | None = None
+        self._pinned_ptrs: dict[str, int] = {}
+
+        with CudaDeviceGuard(self.device_id):
+            flags = getattr(
+                getattr(cudart, "cudaStreamCreateFlags", None),
+                "cudaStreamNonBlocking",
+                1,
+            )
+            self._stream = checkCudaErrors(cudart.cudaStreamCreateWithFlags(flags))
+
+    @property
+    def buffer(self) -> Any:
+        return self._trt.buffer
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._trt, item)
+
+    def _free_pinned(self) -> None:
+        if not self._pinned_ptrs:
+            return
+        try:
+            with CudaDeviceGuard(self.device_id):
+                for ptr in self._pinned_ptrs.values():
+                    if ptr:
+                        cudart.cudaFreeHost(ptr)
+        except Exception:
+            pass
+        self._pinned_ptrs.clear()
+
+    def _allocate_pinned_buffers(self) -> None:
+        self._free_pinned()
+        host_alloc_flag = getattr(cudart, "cudaHostAllocDefault", 0)
+        for name in self._trt.tensor_name_list:
+            buf_entry = self._trt.buffer.get(name)
+            if not buf_entry:
+                continue
+            host_arr, _dev_ptr, n_byte = buf_entry
+            if n_byte <= 0 or host_arr.size == 0:
+                continue
+            try:
+                err, ptr = cudart.cudaHostAlloc(int(n_byte), host_alloc_flag)
+                if err.value != 0 or not ptr:
+                    continue
+                self._pinned_ptrs[name] = ptr
+                c_buf = (ctypes.c_uint8 * int(n_byte)).from_address(ptr)
+                pinned_arr = np.frombuffer(c_buf, dtype=host_arr.dtype).reshape(host_arr.shape)
+                np.copyto(pinned_arr, host_arr)
+                self._trt.buffer[name][0] = pinned_arr
+                if self._trt.engine.get_tensor_location(name) != trt.TensorLocation.DEVICE:
+                    self._trt.context.set_tensor_address(name, pinned_arr.ctypes.data)
+            except Exception:
+                # Fall back to standard pageable numpy buffer transparently
+                continue
+
+    def setup(self, input_data: dict[str, np.ndarray] | None = None) -> None:
+        input_data = input_data or {}
+        ensure_cuda_device(self.device_id)
+
+        sig = tuple((name, tuple(data.shape), data.dtype) for name, data in input_data.items())
+        if sig == self._cached_sig and self._trt.buffer:
+            for name, data in input_data.items():
+                dst = self._trt.buffer[name][0]
+                if data.dtype == dst.dtype and data.flags["C_CONTIGUOUS"]:
+                    np.copyto(dst, data)
+                else:
+                    np.copyto(dst, np.ascontiguousarray(data, dtype=dst.dtype))
+                if self._trt.engine.get_tensor_location(name) != trt.TensorLocation.DEVICE:
+                    self._trt.context.set_tensor_address(name, dst.ctypes.data)
+            return
+
+        self._free_pinned()
+        self._trt.setup(input_data)
+        self._allocate_pinned_buffers()
+        self._cached_sig = sig
+
+    def infer(self, stream: int | None = None) -> None:
+        ensure_cuda_device(self.device_id)
+        target_stream = self._stream if stream is None else stream
+        self._trt.infer_async(stream=target_stream)
+        checkCudaErrors(cudart.cudaStreamSynchronize(target_stream))
+
+    def infer_async(self, stream: int | None = None) -> None:
+        ensure_cuda_device(self.device_id)
+        target_stream = self._stream if stream is None else stream
+        self._trt.infer_async(stream=target_stream)
+
+    def synchronize(self) -> None:
+        ensure_cuda_device(self.device_id)
+        checkCudaErrors(cudart.cudaStreamSynchronize(self._stream))
+
+    def __del__(self) -> None:
+        self._free_pinned()
+        stream = getattr(self, "_stream", None)
+        if stream:
+            try:
+                with CudaDeviceGuard(self.device_id):
+                    cudart.cudaStreamDestroy(stream)
+            except Exception:
+                pass
+            self._stream = None

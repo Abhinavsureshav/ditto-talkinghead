@@ -35,6 +35,15 @@ log/*
 *.jpeg
 
 prepare_data
+.venv/
+.env
+**/.env
+*.mp3
 
 !example/audio.wav
 !example/image.png
+!example/custom_character.jpg
+!example/realistic_avatar.png
+!example/realistic_example.png
+!example/new_avatar.png
+!example/voice-preview.wav

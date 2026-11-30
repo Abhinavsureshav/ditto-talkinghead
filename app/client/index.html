@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ditto Live — Real-Time Cloud AI Avatar</title>
+  <link rel="stylesheet" href="styles.css?v=4" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Connection & Status Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="8" r="4" />
+            <path d="M4 20c1.5-4 4.5-6 8-6s6.5 2 8 6" />
+          </svg>
+        </div>
+        <div>
+          <h1>Ditto Live</h1>
+          <span class="subtitle">Real-Time Cloud GPU Avatar</span>
+        </div>
+      </div>
+
+      <form id="connectForm" class="backend-bar" autocomplete="off">
+        <label class="sr-only" for="backendUrlInput">Cloud Backend URL</label>
+        <input
+          id="backendUrlInput"
+          type="text"
+          placeholder="https://your-tunnel.trycloudflare.com or http://127.0.0.1:8000"
+          spellcheck="false"
+        />
+        <button id="connectBtn" type="submit" class="btn btn-primary">Connect</button>
+      </form>
+
+      <div class="topbar-meta">
+        <div id="connPill" class="pill pill-disconnected">
+          <span class="dot"></span>
+          <span id="connText">Disconnected</span>
+        </div>
+        <div id="gpuPill" class="pill pill-muted" title="Remote GPU & VRAM">
+          <span id="gpuText">GPU: —</span>
+        </div>
+        <button id="themeToggle" class="icon-btn" type="button" title="Toggle Dark/Light Theme" aria-label="Toggle theme">
+          <svg id="themeIconSun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+          </svg>
+          <svg id="themeIconMoon" class="hidden" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Studio Layout -->
+    <main class="workspace">
+      <!-- Left: Large Avatar Stage -->
+      <section class="stage-section" aria-label="Live Avatar Stage">
+        <div id="stageCard" class="stage-card state-idle">
+          <div class="stage-hud stage-hud-top">
+            <div class="hud-group">
+              <span id="avatarStatePill" class="hud-pill hud-state">
+                <span class="state-dot"></span>
+                <span id="avatarStateText">Idle</span>
+              </span>
+              <span id="resPill" class="hud-pill">—</span>
+            </div>
+            <div class="hud-group telemetry-group">
+              <span class="hud-pill" title="Sustained rendering FPS">FPS: <strong id="fpsVal">—</strong></span>
+              <span class="hud-pill" title="Time to first video frame">TTFF: <strong id="ttffVal">—</strong></span>
+              <span class="hud-pill" title="Buffered A/V queue">Buf: <strong id="bufVal">0 ms</strong></span>
+              <span class="hud-pill" title="WebSocket ping RTT">RTT: <strong id="rttVal">—</strong></span>
+            </div>
+          </div>
+
+          <div class="canvas-wrap">
+            <canvas id="avatarCanvas" width="538" height="720"></canvas>
+            <div id="stagePlaceholder" class="stage-placeholder">
+              <p>Connect to your remote Ditto GPU backend to load the live avatar.</p>
+            </div>
+          </div>
+
+          <div class="stage-controls">
+            <div class="stage-actions">
+              <button id="convToggleBtn" class="btn btn-accent" type="button" disabled>
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                  <line x1="12" y1="19" x2="12" y2="23" />
+                  <line x1="8" y1="23" x2="16" y2="23" />
+                </svg>
+                <span id="convToggleLabel">Start Conversation</span>
+              </button>
+
+              <button id="stopBtn" class="btn btn-danger" type="button" disabled title="Interrupt speech & clear queue (Barge-In)">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                  <rect x="6" y="6" width="12" height="12" rx="2" />
+                </svg>
+                <span>Stop</span>
+              </button>
+
+              <button id="muteBtn" class="btn btn-ghost" type="button" title="Mute / Unmute Avatar Audio">
+                <svg id="muteIconOff" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                  <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+                </svg>
+                <svg id="muteIconOn" class="hidden" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                  <line x1="23" y1="9" x2="17" y2="15" />
+                  <line x1="17" y1="9" x2="23" y2="15" />
+                </svg>
+                <span id="muteLabel">Audio On</span>
+              </button>
+            </div>
+
+            <div class="preset-group">
+              <label for="qualityPreset">Quality</label>
+              <select id="qualityPreset" aria-label="Render quality preset">
+                <option value="720:6">Fast (720px · 6 steps)</option>
+                <option value="720:10" selected>Balanced (720px · 10 steps)</option>
+                <option value="1200:10">HD (1200px · 10 steps)</option>
+              </select>
+              <label for="syncModeSelect">Sync</label>
+              <select id="syncModeSelect" aria-label="Audio-Video sync buffer">
+                <option value="auto" selected>Adaptive Sync (1.6s)</option>
+                <option value="low">Low Latency (480ms)</option>
+                <option value="smooth">Smooth (Wait Turn)</option>
+              </select>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right: Conversation, Voice & Studio Controls -->
+      <aside class="sidebar">
+        <nav class="tabs" role="tablist" aria-label="Control panels">
+          <button class="tab-btn active" type="button" role="tab" data-tab="chat" aria-selected="true">Conversation</button>
+          <button class="tab-btn" type="button" role="tab" data-tab="studio" aria-selected="false">Avatar &amp; Media</button>
+          <button class="tab-btn" type="button" role="tab" data-tab="settings" aria-selected="false">AI &amp; Voice</button>
+        </nav>
+
+        <!-- Tab 1: Conversation -->
+        <div id="tab-chat" class="tab-panel active">
+          <div class="panel-header">
+            <h2>Live Transcript</h2>
+            <button id="clearChatBtn" class="btn btn-xs btn-ghost" type="button">Clear</button>
+          </div>
+
+          <div id="chatLog" class="chat-log" aria-live="polite">
+            <div class="chat-empty">
+              Connect to the cloud GPU, then type a message or hold/click the microphone to talk to your Ditto avatar.
+            </div>
+          </div>
+
+          <div id="liveSpeechPreview" class="live-speech hidden">
+            <span class="pulse-dot"></span>
+            <span id="liveSpeechText">Listening…</span>
+          </div>
+
+          <form id="chatForm" class="composer">
+            <textarea
+              id="chatInput"
+              rows="2"
+              placeholder="Ask your avatar anything, or enter text to speak directly..."
+            ></textarea>
+            <div class="composer-actions">
+              <button
+                id="micBtn"
+                class="btn btn-mic"
+                type="button"
+                disabled
+                title="Click to start/stop voice input"
+              >
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                </svg>
+                <span id="micBtnLabel">Speak</span>
+              </button>
+
+              <div class="send-group">
+                <button id="ttsOnlyBtn" class="btn btn-secondary" type="button" disabled title="Speak this exact text with TTS (no LLM)">
+                  TTS Only
+                </button>
+                <button id="sendChatBtn" class="btn btn-primary" type="submit" disabled>
+                  Send
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+
+        <!-- Tab 2: Avatar & Audio Clips -->
+        <div id="tab-studio" class="tab-panel">
+          <div class="control-block">
+            <div class="block-head">
+              <h3>Avatar Portrait</h3>
+              <label class="upload-link">
+                + Upload Image
+                <input id="avatarUploadInput" type="file" accept=".png,.jpg,.jpeg,.webp" hidden />
+              </label>
+            </div>
+            <div class="avatar-select-row">
+              <img id="avatarPreviewImg" class="avatar-thumb" alt="Selected avatar preview" />
+              <div class="select-col">
+                <select id="avatarSelect" aria-label="Select avatar"></select>
+                <span class="hint">Built-in &amp; uploaded portraits cached on GPU.</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="control-block">
+            <div class="block-head">
+              <h3>Drive with Audio File</h3>
+              <label class="upload-link">
+                + Upload Audio
+                <input id="audioUploadInput" type="file" accept=".wav,.mp3,.ogg,.flac,.m4a" hidden />
+              </label>
+            </div>
+            <div class="inline-row">
+              <select id="audioSelect" aria-label="Select audio clip"></select>
+              <button id="playAudioBtn" class="btn btn-secondary" type="button" disabled>Play Clip</button>
+            </div>
+            <p class="hint">Stream any WAV/MP3 speech file directly through Ditto.</p>
+          </div>
+        </div>
+
+        <!-- Tab 3: AI & Voice Providers -->
+        <div id="tab-settings" class="tab-panel">
+          <div class="control-block">
+            <h3>Speech-to-Text (Mic Input)</h3>
+            <select id="sttSelect" aria-label="Speech to Text provider">
+              <option value="local" selected>Server Whisper (Free Offline)</option>
+              <option value="browser">Browser Web Speech (Free)</option>
+            </select>
+            <p id="sttHint" class="hint">
+              Server Whisper runs on the cloud server at ₹0 with no API keys and works in any browser.
+            </p>
+          </div>
+
+          <div class="control-block">
+            <h3>Conversational LLM</h3>
+            <select id="llmSelect" aria-label="LLM provider">
+              <option value="fallback">Built-in Offline Fallback (Free)</option>
+            </select>
+            <p class="hint">
+              Configured free/BYOK providers are detected automatically from the server environment.
+            </p>
+          </div>
+
+          <div class="control-block">
+            <h3>TTS Voice</h3>
+            <select id="voiceSelect" aria-label="TTS voice">
+              <option value="en-US-JennyNeural">Jenny (US English, Female)</option>
+            </select>
+            <p class="hint">Edge-TTS provides neural voices at zero cost.</p>
+          </div>
+
+          <div class="control-block">
+            <h3>JPEG Stream Quality</h3>
+            <div class="range-row">
+              <input id="jpegQualityRange" type="range" min="60" max="95" step="5" value="85" />
+              <span id="jpegQualityVal">85</span>
+            </div>
+          </div>
+        </div>
+
+        <div id="toastStack" class="toast-stack" aria-live="assertive"></div>
+      </aside>
+    </main>
+  </div>
+
+  <script src="app.js?v=4"></script>
+</body>
+</html>
