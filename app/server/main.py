@@ -286,7 +286,11 @@ async def ws_avatar(websocket: WebSocket) -> None:
             msg_type = data.get("type", "")
 
             if msg_type == "ping":
-                await send_json_safe({"type": "pong", "ts": time.time(), **manager.gpu_telemetry()})
+                is_busy = active_task is not None and not active_task.done()
+                if is_busy:
+                    await send_json_safe({"type": "pong", "ts": time.time()})
+                else:
+                    await send_json_safe({"type": "pong", "ts": time.time(), **manager.gpu_telemetry()})
 
             elif msg_type == "init":
                 cfg.avatar_name = data.get("avatar", cfg.avatar_name)

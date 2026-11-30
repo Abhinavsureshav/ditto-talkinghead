@@ -230,7 +230,7 @@ class KnowledgeBase:
             ]
 
     def concise_fallback_answer(self, query: str) -> str | None:
-        """Return a short spoken 1-2 sentence answer from the top matching KB passage."""
+        """Return a crisp 1-sentence (or <=175 char) spoken answer from the top matching KB passage."""
         hits = self.search(query, top_k=2)
         if not hits or hits[0]["score"] < 1.5:
             return None
@@ -239,13 +239,17 @@ class KnowledgeBase:
         if not sentences:
             return None
 
-        # Pick up to 2 best sentences containing query keywords
+        # Pick the highest-scoring sentence; include a 2nd only if total stays concise (~6s speech)
         q_tokens = set(_tokenize(query))
         ranked = sorted(
             enumerate(sentences),
             key=lambda item: (len(q_tokens & set(_tokenize(item[1]))), -item[0]),
             reverse=True,
         )
-        chosen_idxs = sorted(idx for idx, _ in ranked[:2])
-        answer = " ".join(sentences[i] for i in chosen_idxs)
-        return answer
+        best_idx = ranked[0][0]
+        chosen_idxs = [best_idx]
+        if len(ranked) > 1:
+            second_idx = ranked[1][0]
+            if len(sentences[best_idx]) + 1 + len(sentences[second_idx]) <= 175:
+                chosen_idxs = sorted([best_idx, second_idx])
+        return " ".join(sentences[i] for i in chosen_idxs)
