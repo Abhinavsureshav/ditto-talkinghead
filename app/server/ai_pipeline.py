@@ -64,7 +64,7 @@ def get_provider_status() -> dict[str, Any]:
         "llm_default": "sarvam",
         "stt_default": "sarvam",
         "llm_providers": [
-            {"id": "sarvam", "label": "Sarvam AI (sarvam-105b)", "configured": sarvam_ok},
+            {"id": "sarvam", "label": "Sarvam AI (sarvam-105b-conversations)", "configured": sarvam_ok},
         ],
         "stt_providers": [
             {"id": "sarvam", "label": "Sarvam AI Saaras v4 (STT)", "configured": sarvam_ok},
@@ -139,7 +139,9 @@ async def stream_llm_tokens(
         raise ValueError(f"Unsupported LLM provider '{chosen}'; only 'sarvam' is enabled.")
 
     api_key = resolve_sarvam_api_key(api_key_override)
-    mdl = (model or os.getenv("SARVAM_LLM_MODEL", "sarvam-105b")).strip() or "sarvam-105b"
+    mdl = (
+        model or os.getenv("SARVAM_LLM_MODEL", "sarvam-105b-conversations")
+    ).strip() or "sarvam-105b-conversations"
 
     # Inject retrieved Knowledge Base passages into the request messages
     user_query = messages[-1]["content"] if messages else ""
@@ -158,13 +160,16 @@ async def stream_llm_tokens(
             *req_messages[1:],
         ]
 
-    payload = {
+    payload: dict[str, Any] = {
         "model": mdl,
         "messages": req_messages,
         "stream": True,
-        "temperature": 0.5,
-        "max_tokens": 200,
+        "temperature": 0.6,
+        "max_tokens": 1024,
     }
+    if mdl == "sarvam-105b":
+        # Turn off reasoning tokens so max_tokens goes directly to the spoken answer
+        payload["reasoning_effort"] = None
 
     async with httpx.AsyncClient(timeout=60.0) as client:
         async with client.stream(
@@ -179,6 +184,7 @@ async def stream_llm_tokens(
             if resp.status_code >= 400:
                 body = (await resp.aread()).decode("utf-8", errors="replace")
                 raise RuntimeError(f"Sarvam LLM error ({resp.status_code}): {body}")
+            emitted = False
             async for line in resp.aiter_lines():
                 if not line or not line.startswith("data:"):
                     continue
@@ -189,13 +195,21 @@ async def stream_llm_tokens(
                     chunk = json.loads(body)
                 except json.JSONDecodeError:
                     continue
+                if "error" in chunk and chunk["error"]:
+                    raise RuntimeError(f"Sarvam LLM stream error: {chunk['error']}")
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
-                delta_obj = choices[0].get("delta") or {}
+                first = choices[0] or {}
+                delta_obj = first.get("delta") or first.get("message") or {}
                 delta = delta_obj.get("content")
                 if delta:
+                    emitted = True
                     yield delta
+            if not emitted:
+                raise RuntimeError(
+                    f"Sarvam LLM ({mdl}) returned no spoken content. Try switching to sarvam-105b-conversations or retrying."
+                )
 
 
 async def stream_llm_to_tts_audio(
