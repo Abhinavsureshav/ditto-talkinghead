@@ -338,29 +338,45 @@ class FastWarpF3D:
             return np.zeros(out_host.shape, dtype=out_host.dtype)
 
         ensure_cuda_device(proxy.device_id)
-        if proxy.device_id == self._target_device_id:
+        try:
+            if proxy.device_id == self._target_device_id:
+                checkCudaErrors(
+                    cudart.cudaMemcpyAsync(
+                        slot.dev_ptr,
+                        out_dev,
+                        slot.n_bytes,
+                        cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice,
+                        stream=proxy._stream,
+                    )
+                )
+            else:
+                checkCudaErrors(
+                    cudart.cudaMemcpyPeerAsync(
+                        slot.dev_ptr,
+                        self._target_device_id,
+                        out_dev,
+                        proxy.device_id,
+                        slot.n_bytes,
+                        stream=proxy._stream,
+                    )
+                )
+            checkCudaErrors(cudart.cudaStreamSynchronize(proxy._stream))
+            return slot
+        except Exception as exc:
+            slot.release()
+            self._enabled = False
+            print(f"[FastWarpF3D] Zero-copy transfer fallback to CPU: {exc}", flush=True)
             checkCudaErrors(
                 cudart.cudaMemcpyAsync(
-                    slot.dev_ptr,
+                    out_host.ctypes.data,
                     out_dev,
-                    slot.n_bytes,
-                    cudart.cudaMemcpyKind.cudaMemcpyDeviceToDevice,
+                    out_bytes,
+                    cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost,
                     stream=proxy._stream,
                 )
             )
-        else:
-            checkCudaErrors(
-                cudart.cudaMemcpyPeerAsync(
-                    slot.dev_ptr,
-                    self._target_device_id,
-                    out_dev,
-                    proxy.device_id,
-                    slot.n_bytes,
-                    stream=proxy._stream,
-                )
-            )
-        checkCudaErrors(cudart.cudaStreamSynchronize(proxy._stream))
-        return slot
+            checkCudaErrors(cudart.cudaStreamSynchronize(proxy._stream))
+            return out_host.copy()
 
     def __getattr__(self, item: str) -> Any:
         return getattr(self._base, item)
@@ -480,7 +496,7 @@ def resolve_gpu_map(gpu_split: str | None, device_count: int) -> dict[str, int]:
             "warp_f3d": 0,
             "decode_f3d": 0,
         }
-    if mode == "decode1":
+    if mode in ("auto", "decode1"):
         return {
             "avatar_registrar": 0,
             "wav2feat": 0,
@@ -498,7 +514,7 @@ def resolve_gpu_map(gpu_split: str | None, device_count: int) -> dict[str, int]:
             "warp_f3d": 0,
             "decode_f3d": 1,
         }
-    if mode in ("auto", "warp_decode1"):
+    if mode == "warp_decode1":
         return {
             "avatar_registrar": 0,
             "wav2feat": 0,
