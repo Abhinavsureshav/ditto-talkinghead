@@ -287,11 +287,17 @@
       this.autoBonusFrames = 0;
       this.lastStreamFps = 19.5;
       this.turnTextChars = 0;
+      this.pendingSegments = [];
+      this.activeSegIdx = 0;
+      this.hasExplicitSegments = false;
+      this.serverTurnDone = false;
       this._startRaf();
     }
 
     setTurnText(text) {
-      this.turnTextChars = (text || "").trim().length;
+      if (!this.hasExplicitSegments) {
+        this.turnTextChars = (text || "").trim().length;
+      }
     }
 
     setMeasuredFps(fps) {
@@ -300,15 +306,54 @@
       }
     }
 
+    startSegment(segmentIdx, text) {
+      this.hasExplicitSegments = true;
+      const textChars = (text || "").trim().length;
+      const isInitialSlot =
+        segmentIdx === this.activeSegIdx &&
+        !this.hasStartedBurst &&
+        this.incoming.length === 0 &&
+        this.scheduledVideo.length === 0 &&
+        !this.workletPlaying &&
+        !this.turnEnded &&
+        this.pendingSegments.length === 0;
+      if (isInitialSlot) {
+        this.turnTextChars = textChars;
+        return;
+      }
+      this.pendingSegments.push({ segmentIdx, textChars, packets: [], ended: false });
+      this._maybeAdvanceOrIdle();
+    }
+
+    markSegmentEnded(segmentIdx) {
+      if (this.pendingSegments.length > 0) {
+        const target =
+          this.pendingSegments.find((s) => s.segmentIdx === segmentIdx) ||
+          this.pendingSegments[this.pendingSegments.length - 1];
+        target.ended = true;
+        return;
+      }
+      this._markActiveEnded();
+    }
+
+    _markActiveEnded() {
+      this.turnEnded = true;
+      if (this.workletNode) {
+        this.workletNode.port.postMessage({ type: "turn_ended", ended: true });
+      }
+      this._drain();
+      this._maybeAdvanceOrIdle();
+    }
+
     _getEffectiveStartFrames(preset, isAuto, bonus) {
       if (!isAuto) return preset.startFrames;
       const genFps = Math.max(10, Math.min(35, this.lastStreamFps || 19.5));
       if (genFps >= 25.0) {
         return Math.max(8, Math.min(24, 8 + Math.floor(bonus / 2)));
       }
-      const estFrames = this.turnTextChars > 0 ? Math.max(40, Math.round(this.turnTextChars * 1.6)) : 180;
-      const deficit = Math.ceil(estFrames * (1.0 - genFps / 25.0)) + 8;
-      return Math.max(12, Math.min(110, deficit + Math.floor(bonus / 2)));
+      const estFrames = this.turnTextChars > 0 ? Math.max(40, Math.round(this.turnTextChars * 1.6)) : 160;
+      const deficit = Math.ceil(estFrames * (1.0 - genFps / 25.0)) + 4;
+      return Math.max(10, Math.min(110, deficit + Math.floor(bonus / 2)));
     }
 
     ensureAudio() {
@@ -429,17 +474,22 @@
         .catch(() => {
           pkt.broken = true;
         });
-      this.incoming.push(pkt);
-      this._drain();
+      if (this.pendingSegments.length > 0) {
+        this.pendingSegments[this.pendingSegments.length - 1].packets.push(pkt);
+      } else {
+        this.incoming.push(pkt);
+        this._drain();
+      }
     }
 
     markTurnEnded() {
-      this.turnEnded = true;
-      if (this.workletNode) {
-        this.workletNode.port.postMessage({ type: "turn_ended", ended: true });
+      this.serverTurnDone = true;
+      if (this.pendingSegments.length === 0) {
+        this._markActiveEnded();
+      } else {
+        this.pendingSegments[this.pendingSegments.length - 1].ended = true;
+        this._maybeAdvanceOrIdle();
       }
-      this._drain();
-      this._maybeNotifyIdle();
     }
 
     _drain() {
@@ -524,19 +574,59 @@
       }
     }
 
-    _maybeNotifyIdle() {
+    _maybeAdvanceOrIdle() {
       const audioActive = this.useFallback ? this.activeSources.size > 0 : this.workletPlaying;
       if (
-        this.turnEnded &&
-        this.incoming.length === 0 &&
-        !audioActive &&
-        this.scheduledVideo.length === 0 &&
-        typeof this.onIdleCallback === "function"
+        !this.turnEnded ||
+        this.incoming.length > 0 ||
+        audioActive ||
+        this.scheduledVideo.length > 0
       ) {
+        return;
+      }
+
+      if (this.pendingSegments.length > 0) {
+        const nextSeg = this.pendingSegments.shift();
+        this._audioGen += 1;
+        if (this.workletNode) {
+          this.workletNode.port.postMessage({ type: "reset", gen: this._audioGen });
+        }
+        this.workletPlaying = false;
+        this.workletAvailSamples = 0;
+        this.reportedReadPos = 0;
+        this.reportedAtMs = 0;
+        for (const src of this.activeSources) {
+          try {
+            src.onended = null;
+            src.stop();
+          } catch (_) {}
+        }
+        this.activeSources.clear();
+        this.nextAudioTime = 0;
+        this.activeSegIdx = nextSeg.segmentIdx;
+        this.incoming = nextSeg.packets;
+        this.turnEnded = nextSeg.ended;
+        if (this.turnEnded && this.workletNode) {
+          this.workletNode.port.postMessage({ type: "turn_ended", ended: true });
+        }
+        this.hasStartedBurst = false;
+        this.turnTextChars = nextSeg.textChars;
+        this._drain();
+        if (this.turnEnded && this.incoming.length === 0) {
+          this._maybeAdvanceOrIdle();
+        }
+        return;
+      }
+
+      if (this.serverTurnDone && typeof this.onIdleCallback === "function") {
         const cb = this.onIdleCallback;
         this.onIdleCallback = null;
         cb();
       }
+    }
+
+    _maybeNotifyIdle() {
+      this._maybeAdvanceOrIdle();
     }
 
     reset() {
@@ -572,6 +662,19 @@
           item.bmp = null;
         }
       }
+      for (const seg of this.pendingSegments) {
+        for (const item of seg.packets) {
+          item.cancelled = true;
+          if (item.bmp) {
+            item.bmp.close();
+            item.bmp = null;
+          }
+        }
+      }
+      this.pendingSegments = [];
+      this.activeSegIdx = 0;
+      this.hasExplicitSegments = false;
+      this.serverTurnDone = false;
       this.incoming = [];
       this.scheduledVideo = [];
       this.nextAudioTime = 0;
@@ -658,6 +761,7 @@
           this.activeSources.size === 0 &&
           this.scheduledVideo.length === 0 &&
           this.incoming.length === 0 &&
+          this.pendingSegments.length === 0 &&
           state.avatarState !== "speaking";
         if (isIdleVisual && state.idleLoopFrames.length > 1) {
           if (!state.idleLoopStartMs) {
@@ -1047,6 +1151,14 @@
           els.chatLog.scrollTop = els.chatLog.scrollHeight;
         }
         player.setTurnText(state.assistantStreamingEl.textContent);
+        break;
+
+      case "segment_start":
+        player.startSegment(msg.segment || 0, msg.text || "");
+        break;
+
+      case "segment_done":
+        player.markSegmentEnded(msg.segment || 0);
         break;
 
       case "turn_done":

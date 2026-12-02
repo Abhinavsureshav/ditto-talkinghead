@@ -302,6 +302,142 @@ async def stream_llm_tokens(
                     yield delta
 
 
+def split_spoken_sentences(text: str, min_segment_chars: int = 35) -> list[str]:
+    """Split text into natural sentence segments while keeping initials intact and merging tiny stubs."""
+    raw = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text.strip()) if s.strip()]
+    if not raw:
+        return []
+    merged: list[str] = []
+    for piece in raw:
+        if merged and re.search(r"\b[A-Z]\.$", merged[-1]):
+            merged[-1] = f"{merged[-1]} {piece}"
+        else:
+            merged.append(piece)
+
+    out: list[str] = []
+    for piece in merged:
+        if out and len(out[-1]) < min_segment_chars:
+            out[-1] = f"{out[-1]} {piece}"
+        else:
+            out.append(piece)
+    if len(out) > 1 and len(out[-1]) < min_segment_chars:
+        out[-2] = f"{out[-2]} {out[-1]}"
+        out.pop()
+    return out
+
+
+def prefetch_tts_chunks(
+    text: str,
+    tts_provider: str | None = None,
+    tts_voice: str | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> AsyncIterator[np.ndarray]:
+    """Start synthesizing TTS immediately in a background task and return its async chunk iterator."""
+    q: asyncio.Queue[np.ndarray | Exception | None] = asyncio.Queue()
+
+    async def _worker() -> None:
+        try:
+            async for chunk in synthesize_text_stream(text, provider=tts_provider, voice=tts_voice):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                await q.put(chunk)
+        except Exception as exc:
+            await q.put(exc)
+        finally:
+            await q.put(None)
+
+    task = asyncio.create_task(_worker())
+
+    async def _iter() -> AsyncIterator[np.ndarray]:
+        try:
+            while True:
+                item = await q.get()
+                if item is None:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    return _iter()
+
+
+async def stream_llm_sentence_segments(
+    session: ConversationSession,
+    user_text: str,
+    llm_provider: str | None = None,
+    llm_model: str | None = None,
+    tts_provider: str | None = None,
+    tts_voice: str | None = None,
+    on_text_delta: Callable[[str], Any] | None = None,
+    on_full_reply: Callable[[str], Any] | None = None,
+    cancel_event: asyncio.Event | None = None,
+    api_key_override: str | None = None,
+) -> AsyncIterator[tuple[str, AsyncIterator[np.ndarray]]]:
+    """Yield `(sentence_text, prefetched_audio_iter)` segments cleanly for pipelined avatar speech."""
+    session.append("user", user_text)
+    messages = session.build_messages()
+
+    seg_q: asyncio.Queue[tuple[str, AsyncIterator[np.ndarray]] | None] = asyncio.Queue()
+    full_reply_parts: list[str] = []
+
+    def _enqueue_sentence(sent: str) -> None:
+        seg_q.put_nowait((sent, prefetch_tts_chunks(sent, tts_provider, tts_voice, cancel_event)))
+
+    async def _produce() -> None:
+        buf = ""
+        first_sent = True
+        try:
+            async for token in stream_llm_tokens(
+                messages,
+                provider=llm_provider,
+                model=llm_model,
+                api_key_override=api_key_override,
+            ):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                full_reply_parts.append(token)
+                buf += token
+                if on_text_delta is not None:
+                    await on_text_delta(token)
+
+                # Emit first natural sentence early so speech starts fast; stream subsequent sentences cleanly
+                parts = split_spoken_sentences(buf, min_segment_chars=35 if first_sent else 50)
+                if len(parts) > 1 and _SENTENCE_SPLIT_RE.search(buf):
+                    for s in parts[:-1]:
+                        _enqueue_sentence(s)
+                        first_sent = False
+                    buf = parts[-1]
+
+            tail = buf.strip()
+            if tail and (cancel_event is None or not cancel_event.is_set()):
+                _enqueue_sentence(tail)
+        finally:
+            seg_q.put_nowait(None)
+            full_reply = "".join(full_reply_parts).strip()
+            if full_reply:
+                session.append("assistant", full_reply)
+                if on_full_reply is not None:
+                    await on_full_reply(full_reply)
+
+    producer = asyncio.create_task(_produce())
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            item = await seg_q.get()
+            if item is None:
+                break
+            yield item
+    finally:
+        if not producer.done():
+            producer.cancel()
+        await asyncio.gather(producer, return_exceptions=True)
+
+
 async def stream_llm_to_tts_audio(
     session: ConversationSession,
     user_text: str,

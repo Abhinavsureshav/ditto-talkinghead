@@ -30,6 +30,9 @@ from app.server.ai_pipeline import (
     ConversationSession,
     get_provider_status,
     kb,
+    prefetch_tts_chunks,
+    split_spoken_sentences,
+    stream_llm_sentence_segments,
     stream_llm_to_tts_audio,
     transcribe_audio,
 )
@@ -237,7 +240,11 @@ async def ws_avatar(websocket: WebSocket) -> None:
                 await send_json_safe({"type": "transcript", "role": "assistant", "text": full})
                 await send_json_safe({"type": "status", "state": "speaking"})
 
-            audio_stream = stream_llm_to_tts_audio(
+            total_frames = 0
+            total_wall = 0.0
+            first_ttff = 0.0
+            seg_idx = 0
+            async for seg_text, seg_audio in stream_llm_sentence_segments(
                 conversation,
                 user_text,
                 llm_provider=llm_provider,
@@ -248,11 +255,32 @@ async def ws_avatar(websocket: WebSocket) -> None:
                 on_full_reply=_on_reply,
                 cancel_event=cancel_event,
                 api_key_override=api_key_override,
+            ):
+                if cancel_event.is_set():
+                    break
+                await send_json_safe({"type": "segment_start", "segment": seg_idx, "text": seg_text})
+                summary = await manager.stream_audio_chunks(
+                    seg_audio, cfg, cancel_event, send_binary_safe, send_json_safe
+                )
+                await send_json_safe({"type": "segment_done", "segment": seg_idx, **summary})
+                total_frames += int(summary.get("frames", 0))
+                total_wall += float(summary.get("wall_s", 0.0))
+                if seg_idx == 0:
+                    first_ttff = float(summary.get("ttff_ms", 0.0))
+                seg_idx += 1
+
+            avg_fps = round(total_frames / total_wall, 2) if total_wall > 0 else 0.0
+            await send_json_safe(
+                {
+                    "type": "turn_done",
+                    "frames": total_frames,
+                    "wall_s": round(total_wall, 2),
+                    "fps": avg_fps,
+                    "ttff_ms": first_ttff,
+                    "segments": seg_idx,
+                    "cancelled": cancel_event.is_set(),
+                }
             )
-            summary = await manager.stream_audio_chunks(
-                audio_stream, cfg, cancel_event, send_binary_safe, send_json_safe
-            )
-            await send_json_safe({"type": "turn_done", **summary})
             await send_json_safe({"type": "status", "state": "idle", **manager.gpu_telemetry()})
             await send_idle()
         except Exception as exc:
@@ -386,14 +414,48 @@ async def ws_avatar(websocket: WebSocket) -> None:
                     try:
                         await send_json_safe({"type": "status", "state": "speaking"})
                         await send_json_safe({"type": "transcript", "role": "assistant", "text": t})
-                        summary = await manager.stream_audio_chunks(
-                            synthesize_text_stream(t, provider=tp, voice=tv),
-                            cfg,
-                            cancel_event,
-                            send_binary_safe,
-                            send_json_safe,
+                        segments = split_spoken_sentences(t) or [t]
+                        prefetched = [prefetch_tts_chunks(s, tp, tv, cancel_event) for s in segments]
+                        total_frames = 0
+                        total_wall = 0.0
+                        first_ttff = 0.0
+                        try:
+                            for seg_idx, (seg_text, seg_audio) in enumerate(zip(segments, prefetched)):
+                                if cancel_event.is_set():
+                                    break
+                                await send_json_safe({"type": "segment_start", "segment": seg_idx, "text": seg_text})
+                                summary = await manager.stream_audio_chunks(
+                                    seg_audio,
+                                    cfg,
+                                    cancel_event,
+                                    send_binary_safe,
+                                    send_json_safe,
+                                )
+                                await send_json_safe({"type": "segment_done", "segment": seg_idx, **summary})
+                                total_frames += int(summary.get("frames", 0))
+                                total_wall += float(summary.get("wall_s", 0.0))
+                                if seg_idx == 0:
+                                    first_ttff = float(summary.get("ttff_ms", 0.0))
+                        finally:
+                            for seg_audio in prefetched:
+                                aclose = getattr(seg_audio, "aclose", None)
+                                if callable(aclose):
+                                    try:
+                                        await aclose()
+                                    except Exception:
+                                        pass
+                        avg_fps = round(total_frames / total_wall, 2) if total_wall > 0 else 0.0
+                        await send_json_safe(
+                            {
+                                "type": "turn_done",
+                                "frames": total_frames,
+                                "wall_s": round(total_wall, 2),
+                                "fps": avg_fps,
+                                "ttff_ms": first_ttff,
+                                "segments": len(segments),
+                                "cancelled": cancel_event.is_set(),
+                            }
                         )
-                        await send_json_safe({"type": "turn_done", **summary})
                         await send_json_safe({"type": "status", "state": "idle", **manager.gpu_telemetry()})
                         await send_idle()
                     except Exception as exc:
