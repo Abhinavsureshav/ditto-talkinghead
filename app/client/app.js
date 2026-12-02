@@ -285,7 +285,30 @@
       this._audioGen = 0;
       this._lastIdleFrameIdx = -1;
       this.autoBonusFrames = 0;
+      this.lastStreamFps = 19.5;
+      this.turnTextChars = 0;
       this._startRaf();
+    }
+
+    setTurnText(text) {
+      this.turnTextChars = (text || "").trim().length;
+    }
+
+    setMeasuredFps(fps) {
+      if (typeof fps === "number" && fps >= 8 && fps <= 60) {
+        this.lastStreamFps = fps;
+      }
+    }
+
+    _getEffectiveStartFrames(preset, isAuto, bonus) {
+      if (!isAuto) return preset.startFrames;
+      const genFps = Math.max(10, Math.min(35, this.lastStreamFps || 19.5));
+      if (genFps >= 25.0) {
+        return Math.max(8, Math.min(24, 8 + Math.floor(bonus / 2)));
+      }
+      const estFrames = this.turnTextChars > 0 ? Math.max(40, Math.round(this.turnTextChars * 1.6)) : 180;
+      const deficit = Math.ceil(estFrames * (1.0 - genFps / 25.0)) + 8;
+      return Math.max(12, Math.min(110, deficit + Math.floor(bonus / 2)));
     }
 
     ensureAudio() {
@@ -430,7 +453,8 @@
         if (preset.waitTurn) {
           return;
         }
-        if (!this.hasStartedBurst && this.incoming.length < preset.startFrames + bonus) {
+        const startNeeded = this._getEffectiveStartFrames(preset, isAuto, bonus);
+        if (!this.hasStartedBurst && this.incoming.length < startNeeded) {
           return;
         }
         const totalAvailFrames = this.incoming.length + Math.floor(this.workletAvailSamples / 640);
@@ -553,6 +577,7 @@
       this.nextAudioTime = 0;
       this.turnEnded = false;
       this.hasStartedBurst = false;
+      this.turnTextChars = 0;
       this.onIdleCallback = null;
       this._lastIdleFrameIdx = -1;
       els.bufVal.textContent = "0 ms";
@@ -984,7 +1009,10 @@
       }
 
       case "telemetry":
-        if (msg.fps != null && msg.fps > 0) els.fpsVal.textContent = msg.fps.toFixed(1);
+        if (msg.fps != null && msg.fps > 0) {
+          els.fpsVal.textContent = msg.fps.toFixed(1);
+          player.setMeasuredFps(msg.fps);
+        }
         if (msg.ttff_ms != null && msg.ttff_ms > 0) els.ttffVal.textContent = `${Math.round(msg.ttff_ms)} ms`;
         updateGpuTelemetry(msg);
         break;
@@ -998,6 +1026,7 @@
 
       case "transcript":
         if (msg.role === "assistant") {
+          player.setTurnText(msg.text);
           if (state.assistantStreamingEl) {
             state.assistantStreamingEl.textContent = msg.text;
             state.assistantStreamingEl = null;
@@ -1017,6 +1046,7 @@
           state.assistantStreamingEl.textContent += msg.delta || "";
           els.chatLog.scrollTop = els.chatLog.scrollHeight;
         }
+        player.setTurnText(state.assistantStreamingEl.textContent);
         break;
 
       case "turn_done":
