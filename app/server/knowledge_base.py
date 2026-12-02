@@ -252,8 +252,8 @@ class KnowledgeBase:
                 merged.append(piece)
         return merged
 
-    def concise_fallback_answer(self, query: str, max_chars: int = 380) -> str | None:
-        """Return a detailed, natural 2-3 sentence spoken answer from the best matching KB chunk."""
+    def concise_fallback_answer(self, query: str, max_chars: int = 240) -> str | None:
+        """Return a clear, informative ~2-sentence spoken answer from the best matching KB chunk."""
         hits = self.search(query, top_k=3)
         if not hits or hits[0]["score"] < 1.5:
             return None
@@ -288,15 +288,15 @@ class KnowledgeBase:
             if total_len + 1 + s_len <= max_chars:
                 selected.append(idx)
                 total_len += 1 + s_len
-                if len(selected) >= 3 and total_len >= 220:
+                if len(selected) >= 2 and total_len >= 150:
                     break
-        if total_len < 180:
+        if total_len < 130:
             for idx in range(best_sent_idx - 1, -1, -1):
                 s_len = len(best_chunk_sentences[idx])
                 if total_len + 1 + s_len <= max_chars:
                     selected.append(idx)
                     total_len += 1 + s_len
-                    if total_len >= 200:
+                    if total_len >= 150:
                         break
 
         selected.sort()

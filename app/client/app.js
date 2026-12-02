@@ -9,8 +9,8 @@
   const AUDIO_SR = 16000;
 
   const SYNC_PRESETS = {
-    low: { startFrames: 4, rebufferFrames: 6, waitTurn: false },
-    auto: { startFrames: 8, rebufferFrames: 10, waitTurn: false },
+    low: { startFrames: 6, rebufferFrames: 10, waitTurn: false },
+    auto: { startFrames: 18, rebufferFrames: 22, waitTurn: false },
     smooth: { startFrames: 180, rebufferFrames: 90, waitTurn: true },
   };
   const LS_API_KEY = "ditto_session_api_key";
@@ -327,7 +327,7 @@
                 this.reportedReadPos = m.readPos;
                 this.reportedAtMs = performance.now();
                 if (!this.turnEnded && (!els.syncModeSelect.value || els.syncModeSelect.value === "auto")) {
-                  this.autoBonusFrames = Math.min(20, (this.autoBonusFrames || 0) + 6);
+                  this.autoBonusFrames = Math.min(36, (this.autoBonusFrames || 0) + 10);
                 }
                 this._drain();
                 this._maybeNotifyIdle();
