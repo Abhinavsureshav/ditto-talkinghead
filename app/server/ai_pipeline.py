@@ -29,7 +29,8 @@ kb = KnowledgeBase(
 DEFAULT_SYSTEM_PROMPT = (
     "You are a helpful, realistic AI tutor and avatar assistant grounded in the provided knowledge base "
     "(SCERT Kerala Standard IX Social Science I). "
-    "Answer accurately in 1 short, clear spoken sentence (under 18 words). "
+    "Answer clearly and informatively in 2 to 3 concise spoken sentences (around 35 to 65 words) "
+    "with key facts, dates, or examples when relevant. "
     "Avoid markdown formatting, bullet lists, or emojis because your reply is spoken aloud."
 )
 

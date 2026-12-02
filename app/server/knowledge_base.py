@@ -21,8 +21,20 @@ _STOPWORDS = {
 }
 
 
+def _normalize_token(tok: str) -> str:
+    if tok.startswith("palaeo"):
+        tok = "paleo" + tok[6:]
+    if tok in {"asoka", "asokan", "ashokan"}:
+        tok = "ashoka"
+    return tok
+
+
 def _tokenize(text: str) -> list[str]:
-    return [t for t in _TOKEN_RE.findall(text.lower()) if t not in _STOPWORDS]
+    return [
+        _normalize_token(t)
+        for t in _TOKEN_RE.findall(text.lower())
+        if t not in _STOPWORDS
+    ]
 
 
 @dataclass
@@ -209,11 +221,11 @@ class KnowledgeBase:
                         continue
                     idf = self._idf.get(qt, 0.5)
                     score += idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * dl / avg_dl)))
-                # Boost exact title / keyword hits
-                title_low = f"{ch.title} {ch.keywords}".lower()
+                # Boost exact normalized title / keyword hits proportional to term specificity (IDF)
+                title_tokens = set(_tokenize(f"{ch.title} {ch.keywords}"))
                 for qt in q_set:
-                    if qt in title_low:
-                        score += 1.25
+                    if qt in title_tokens:
+                        score += 2.5 * self._idf.get(qt, 0.5)
                 if score > 0:
                     scored.append((score, ch))
 
@@ -229,36 +241,63 @@ class KnowledgeBase:
                 for sc, ch in scored[:top_k]
             ]
 
-    def concise_fallback_answer(self, query: str) -> str | None:
-        """Return a crisp ~4-5s spoken answer (<=115 chars) from the top matching KB passage."""
-        hits = self.search(query, top_k=2)
+    @staticmethod
+    def _split_sentences(text: str) -> list[str]:
+        raw = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
+        merged: list[str] = []
+        for piece in raw:
+            if merged and re.search(r"\b[A-Z]\.$", merged[-1]):
+                merged[-1] = f"{merged[-1]} {piece}"
+            else:
+                merged.append(piece)
+        return merged
+
+    def concise_fallback_answer(self, query: str, max_chars: int = 380) -> str | None:
+        """Return a detailed, natural 2-3 sentence spoken answer from the best matching KB chunk."""
+        hits = self.search(query, top_k=3)
         if not hits or hits[0]["score"] < 1.5:
-            return None
-        top = hits[0]
-        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", top["content"]) if s.strip()]
-        if not sentences:
             return None
 
         q_tokens = set(_tokenize(query))
-        ranked = sorted(
-            enumerate(sentences),
-            key=lambda item: (len(q_tokens & set(_tokenize(item[1]))), -item[0]),
-            reverse=True,
-        )
-        ans = ranked[0][1]
-        if len(ans) > 115:
-            # Strip parenthetical notes first so core spoken statement stays crisp
-            compact = re.sub(r"\s*\([^)]*\)", "", ans).strip()
-            compact = re.sub(r"\s{2,}", " ", compact)
-            if 35 <= len(compact) <= 125:
-                return compact
-            # Otherwise trim at the first clause boundary after 45 chars
-            for sep in ("; ", ", "):
-                idx = compact.find(sep, 45)
-                if 45 <= idx <= 115:
-                    return compact[:idx].rstrip(",;") + "."
-            ans = compact
-        elif len(ranked) > 1 and len(ans) + 1 + len(ranked[1][1]) <= 115:
-            chosen = sorted([ranked[0][0], ranked[1][0]])
-            return " ".join(sentences[i] for i in chosen)
-        return ans
+        best_chunk_sentences: list[str] = []
+        best_sent_idx = 0
+        best_sent_score = -1.0
+
+        for h_idx, hit in enumerate(hits):
+            sentences = self._split_sentences(hit["content"])
+            title_tokens = set(_tokenize(hit.get("title", "")))
+            title_idf = sum(self._idf.get(t, 0.5) for t in (q_tokens & title_tokens))
+            chunk_bonus = max(0.0, 1.5 - h_idx * 0.6) + (hit["score"] * 0.15) + (title_idf * 2.0)
+            for s_idx, sent in enumerate(sentences):
+                s_tokens = set(_tokenize(sent))
+                overlap_idf = sum(self._idf.get(t, 0.5) for t in (q_tokens & s_tokens))
+                score = (overlap_idf * 2.0) + chunk_bonus - (s_idx * 0.04)
+                if score > best_sent_score:
+                    best_sent_score = score
+                    best_sent_idx = s_idx
+                    best_chunk_sentences = sentences
+
+        if not best_chunk_sentences:
+            return None
+
+        # Start with the highest-scoring sentence, prefer continuing forward, then backward only if short
+        selected = [best_sent_idx]
+        total_len = len(best_chunk_sentences[best_sent_idx])
+        for idx in range(best_sent_idx + 1, len(best_chunk_sentences)):
+            s_len = len(best_chunk_sentences[idx])
+            if total_len + 1 + s_len <= max_chars:
+                selected.append(idx)
+                total_len += 1 + s_len
+                if len(selected) >= 3 and total_len >= 220:
+                    break
+        if total_len < 180:
+            for idx in range(best_sent_idx - 1, -1, -1):
+                s_len = len(best_chunk_sentences[idx])
+                if total_len + 1 + s_len <= max_chars:
+                    selected.append(idx)
+                    total_len += 1 + s_len
+                    if total_len >= 200:
+                        break
+
+        selected.sort()
+        return " ".join(best_chunk_sentences[i] for i in selected)
